@@ -1,0 +1,214 @@
+/* Scoped styles for Domain Pedagogy plugin (.lh-dp-*).
+ * Uses LearnHarness host CSS tokens so light and dark themes remain native. */
+
+.lh-dp-topbar-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.42rem;
+  width: 100%;
+  height: 2rem;
+  padding: 0 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--foreground);
+  font-family: var(--font-ui, var(--font-mono, ui-monospace, monospace));
+  font-size: 0.72rem;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.lh-dp-topbar-pill:hover {
+  background: var(--accent);
+}
+
+.lh-dp-topbar-pill[data-customized="true"] {
+  border-color: color-mix(in oklab, #d98a2b 55%, var(--border));
+}
+
+.lh-dp-dot {
+  width: 0.44rem;
+  height: 0.44rem;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--muted-foreground);
+}
+
+.lh-dp-topbar-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lh-dp-panel,
+.lh-dp-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 0.85rem;
+  min-width: 0;
+  color: var(--foreground);
+  font-family: var(--font-prose, var(--font-sans, system-ui, sans-serif));
+  font-size: 0.84rem;
+  line-height: 1.45;
+}
+
+.lh-dp-settings {
+  padding: 0.25rem 0 1rem;
+  gap: 1rem;
+}
+
+.lh-dp-panel-head,
+.lh-dp-settings-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.lh-dp-session-title,
+.lh-dp-heading {
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+}
+
+.lh-dp-section-label {
+  font-size: 0.76rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--foreground);
+}
+
+.lh-dp-muted {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--muted-foreground);
+}
+
+.lh-dp-mono-muted {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 0.7rem;
+  color: var(--muted-foreground);
+}
+
+.lh-dp-card {
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--card);
+  padding: 0.72rem;
+  min-width: 0;
+}
+
+.lh-dp-regime-card {
+  border-color: color-mix(in oklab, #d98a2b 42%, var(--border));
+}
+
+.lh-dp-stack-xs {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.lh-dp-stack-sm {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.lh-dp-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.lh-dp-row-between {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+
+.lh-dp-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.26rem;
+}
+
+.lh-dp-field-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.lh-dp-field-control {
+  min-width: 0;
+}
+
+.lh-dp-field-hint {
+  margin: 0;
+  font-size: 0.74rem;
+  color: var(--muted-foreground);
+}
+
+.lh-dp-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  padding-top: 0.35rem;
+  border-top: 1px solid var(--border);
+}
+
+.lh-dp-regime-live {
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  background: var(--background);
+  padding: 0.55rem 0.65rem;
+  font-size: 0.8rem;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.lh-dp-checklist-head {
+  font-size: 0.73rem;
+  font-weight: 600;
+  color: var(--muted-foreground);
+  padding-top: 0.2rem;
+}
+
+.lh-dp-checklist {
+  margin: 0;
+  padding-left: 1.05rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.77rem;
+  color: var(--muted-foreground);
+}
+
+.lh-dp-preview-box {
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  background: var(--background);
+  padding: 0.65rem 0.75rem;
+  max-height: 22rem;
+  overflow-y: auto;
+  font-size: 0.79rem;
+}
+
+.lh-dp-error:not([hidden]) {
+  margin: 0;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid color-mix(in oklab, var(--destructive) 55%, var(--border));
+  border-radius: 0.4rem;
+  color: var(--destructive);
+  font-size: 0.78rem;
+}
