@@ -1406,6 +1406,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         defaults: cloneConfig(state.defaults),
         folder: initialResolved.folder,
         folderId: initialResolved.folderId,
+        hostFolderId: null,
         bindingSource: initialResolved.bindingSource,
         inferredFromProbe: initialInferred,
         isLegacyDefault: isLegacyDefaultConfig(initialResolved.config),
@@ -1896,8 +1897,18 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
             size: "sm",
             async onClick() {
               if (saving || disposed || signal.aborted) return;
+              const activeFolderId = sessionData.folderId;
+              if (!activeFolderId) return;
               const picked = await desktopPicker();
-              if (saving || disposed || signal.aborted || !picked) return;
+              if (
+                !picked ||
+                saving ||
+                disposed ||
+                signal.aborted ||
+                sessionData.folderId !== activeFolderId
+              ) {
+                return;
+              }
               await addPanelPath(picked);
             },
           },
@@ -2443,11 +2454,11 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         // Render active guardrails checklist (primary + optional secondary).
         checklistEl.replaceChildren();
         const items: string[] = [...visualMeta.checklist];
-        const activeSecondary =
+        const rawSecondary =
           cfg.secondaryProfile ??
-          (cfg.primaryProfile === "auto" && inferred?.secondaryProfile !== visualProfile
-            ? inferred?.secondaryProfile
-            : undefined);
+          (cfg.primaryProfile === "auto" ? inferred?.secondaryProfile : undefined);
+        const activeSecondary =
+          rawSecondary && rawSecondary !== visualProfile ? rawSecondary : undefined;
         if (activeSecondary) {
           items.push(
             `Blend (${PROFILE_META[activeSecondary].shortLabel}): ${PROFILE_META[activeSecondary].summary}`,
@@ -2623,7 +2634,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
             .then((snap) => {
               if (disposed || signal.aborted || reqSeq !== pillReqSeq) return;
               inferred = snap.inferredFromProbe;
-              hostFolderId = snap.bindingSource === "host" ? snap.folderId : null;
+              hostFolderId = snap.hostFolderId ?? null;
               updatePill();
             })
             .catch(() => {});

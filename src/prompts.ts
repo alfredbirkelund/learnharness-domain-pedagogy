@@ -224,11 +224,15 @@ function describeConfigHeader(
   if (config.primaryProfile === "auto" && inferred) {
     parts.push(`inferred=${inferred.primaryProfile}`);
   }
-  const effectiveSecondary =
+  const effectivePrimary =
+    config.primaryProfile === "auto" && inferred
+      ? inferred.primaryProfile
+      : config.primaryProfile;
+  const rawSecondary =
     config.secondaryProfile ??
-    (config.primaryProfile === "auto" && inferred?.secondaryProfile !== inferred?.primaryProfile
-      ? inferred?.secondaryProfile
-      : undefined);
+    (config.primaryProfile === "auto" ? inferred?.secondaryProfile : undefined);
+  const effectiveSecondary =
+    rawSecondary && rawSecondary !== effectivePrimary ? rawSecondary : undefined;
   if (effectiveSecondary) {
     parts.push(`secondary=${effectiveSecondary}`);
   }

@@ -16,8 +16,13 @@ import type {
   PluginUiContent,
 } from "learnharness-plugin-api";
 import { activate as activateBackend } from "../src/backend.ts";
-import type { PluginStateSnapshot, SessionPedagogySnapshot } from "../src/contract.ts";
+import {
+  formatCompactPillLabel,
+  type PluginStateSnapshot,
+  type SessionPedagogySnapshot,
+} from "../src/contract.ts";
 import { activate as activateFrontend } from "../src/main.ts";
+import { assemblePromptBundle } from "../src/prompts.ts";
 
 class MockElement {
   readonly tagName: string;
@@ -1667,6 +1672,347 @@ test("BLOCKING #5 + memoization regression: mountTree resets on folder switch (c
     );
     assert.equal(liveRemoveBtnsAfterUnbind.length, 0, "Unbinding must dispose all panelPathList Remove buttons");
 
+    if (typeof cleanupPanel === "function") cleanupPanel();
+    disposeFrontend();
+    harness.disposeBackend();
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("Pass-2 #1 regression: top-bar pill reflects newly configured host folder and explicit-override-then-unbind revert via snap.hostFolderId", async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lh-dp-host-pill-"));
+  const dataDir = path.join(tempRoot, "data");
+  try {
+    const harness = createFrontendHarness({
+      dataDir,
+      learning: {
+        getSourceOrganization() {
+          return {
+            version: 1,
+            folders: [{ id: "host-fi", name: "Fixed Income", parentId: null }],
+            placements: {
+              chat_host_lifecycle: { folderId: "host-fi" },
+            },
+          };
+        },
+        getSession() {
+          return { id: "chat_host_lifecycle", messages: [] };
+        },
+      },
+    });
+
+    // Host folder "host-fi" is NOT yet configured in state.folders when the pill mounts.
+    const initialSnap = harness.backendCall<SessionPedagogySnapshot>("get-session-state", {
+      sessionId: "chat_host_lifecycle",
+    });
+    assert.equal(initialSnap.folderId, null);
+    assert.equal(initialSnap.bindingSource, "none");
+    assert.equal(initialSnap.hostFolderId, "host-fi");
+
+    const disposeFrontend = await activateFrontend(harness.frontendCtx);
+    const doc = new MockDocument();
+    const topSlot = doc.createElement("div");
+    const target = {} as PluginSurfaceTarget;
+    const topSignal = new AbortController();
+    const cleanupTop = harness.topBarDef!.mount(topSlot as unknown as HTMLElement, {
+      signal: topSignal.signal,
+      surfaceTarget: target,
+      readContext: () => ({
+        placement: "top-bar",
+        surface: "session",
+        sessionId: "chat_host_lifecycle",
+        kind: "teaching",
+        surfaceTarget: target,
+        view: makeMockSessionView("chat_host_lifecycle", target),
+      }),
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    const pillBtn = topSlot.children[0]!;
+    assert.match(pillBtn.findText(), /Axiomatic · L4/);
+
+    // Configure the host folder later in Settings (emits state-changed -> updatePill without RPC).
+    harness.backendCall("upsert-folder", {
+      folder: {
+        folderId: "host-fi",
+        name: "Fixed Income",
+        pedagogy: {
+          primaryProfile: "model-conditional",
+          targetDepth: "L4",
+          familiarityHint: "working",
+        },
+        instructions: "Duration and convexity regime checks.",
+        attachedPaths: [],
+        syllabusChecklist: [],
+      },
+    });
+    assert.match(
+      pillBtn.findText(),
+      /Fixed Inc… · Econ·L4/,
+      "Configuring an unconfigured host folder must immediately update the top-bar pill via snap.hostFolderId",
+    );
+
+    // Explicitly bind to a different folder, then receive turn-settled & record-changed RPCs!
+    harness.backendCall("upsert-folder", {
+      folder: {
+        folderId: "explicit-econ",
+        name: "Econometrics",
+        pedagogy: {
+          primaryProfile: "applied-quant",
+          targetDepth: "L5",
+          familiarityHint: "exam-polish",
+        },
+        instructions: "",
+        attachedPaths: [],
+        syllabusChecklist: [],
+      },
+    });
+    harness.backendCall("bind-session-folder", {
+      sessionId: "chat_host_lifecycle",
+      folderId: "explicit-econ",
+    });
+    assert.match(pillBtn.findText(), /Econometr… · Quant·L5/);
+
+    const overriddenSnap = harness.backendCall<SessionPedagogySnapshot>("get-session-state", {
+      sessionId: "chat_host_lifecycle",
+    });
+    assert.equal(overriddenSnap.bindingSource, "explicit");
+    assert.equal(overriddenSnap.folderId, "explicit-econ");
+    assert.equal(overriddenSnap.hostFolderId, "host-fi");
+
+    harness.fireAppEvent({ type: "turn-settled", chatId: "chat_host_lifecycle" });
+    harness.fireAppEvent({ type: "record-changed", chatId: "chat_host_lifecycle" });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.match(pillBtn.findText(), /Econometr… · Quant·L5/);
+
+    // Unbind explicit folder -> pill must IMMEDIATELY revert to the host folder via retained hostFolderId!
+    harness.backendCall("bind-session-folder", {
+      sessionId: "chat_host_lifecycle",
+      folderId: null,
+    });
+    assert.match(
+      pillBtn.findText(),
+      /Fixed Inc… · Econ·L4/,
+      "Unbinding an explicit folder after turn-settled/record-changed must immediately revert the top-bar pill to the host folder",
+    );
+
+    if (typeof cleanupTop === "function") cleanupTop();
+    disposeFrontend();
+    harness.disposeBackend();
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("Pass-2 #2 regression: Side Panel quickPathBrowseBtn aborts without mutating Folder B when sessionData.folderId switches while desktopPicker is pending", async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lh-dp-browse-switch-"));
+  const dataDir = path.join(tempRoot, "data");
+  const prevLh = (globalThis as { lh?: unknown }).lh;
+  const pickerGate = deferred<string | null>();
+  (globalThis as { lh?: unknown }).lh = {
+    chooseAttachmentFolder: () => pickerGate.promise,
+  };
+
+  try {
+    const addPathCalls: unknown[] = [];
+    const harness = createFrontendHarness({
+      dataDir,
+      callInterceptor(op, input, invoke) {
+        if (op === "add-folder-path") {
+          addPathCalls.push(input);
+        }
+        return invoke();
+      },
+    });
+
+    harness.backendCall("upsert-folder", {
+      folder: {
+        folderId: "folder-a",
+        name: "Folder A",
+        pedagogy: { primaryProfile: "model-conditional", targetDepth: "L4", familiarityHint: "auto" },
+        instructions: "",
+        attachedPaths: ["/courses/a/init.md"],
+        syllabusChecklist: [],
+      },
+    });
+    harness.backendCall("upsert-folder", {
+      folder: {
+        folderId: "folder-b",
+        name: "Folder B",
+        pedagogy: { primaryProfile: "applied-quant", targetDepth: "L4", familiarityHint: "auto" },
+        instructions: "",
+        attachedPaths: ["/courses/b/init.md"],
+        syllabusChecklist: [],
+      },
+    });
+    harness.backendCall("bind-session-folder", { sessionId: "chat_browse_switch", folderId: "folder-a" });
+
+    const disposeFrontend = await activateFrontend(harness.frontendCtx);
+    const doc = new MockDocument();
+    const target = {} as PluginSurfaceTarget;
+    const panelContainer = doc.createElement("div");
+    const panelSignal = new AbortController();
+    const cleanupPanel = harness.sidePanelDef!.mount(panelContainer as unknown as HTMLElement, {
+      surface: "session",
+      sessionId: "chat_browse_switch",
+      kind: "teaching",
+      surfaceTarget: target,
+      signal: panelSignal.signal,
+      view: makeMockSessionView("chat_browse_switch", target),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    const browseBtn = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "button" && w.props.label === "Browse",
+    )!;
+    const folderSelect = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "select" && w.props.label === "Folder / Course context",
+    )!;
+    assert.equal(folderSelect.props.value, "folder-a");
+
+    // Open desktopPicker while bound to Folder A (saving is false).
+    const browsePromise = (browseBtn.props.onClick as () => Promise<void>)();
+
+    // Switch active folder from Folder A to Folder B before desktopPicker resolves!
+    await (folderSelect.props.onChange as (v: string) => Promise<void>)("folder-b");
+    assert.equal(folderSelect.props.value, "folder-b");
+
+    // Resolve desktopPicker -> MUST abort cleanly without mutating Folder B (or Folder A).
+    pickerGate.resolve("/courses/a/picked-late.md");
+    await browsePromise;
+
+    assert.equal(
+      addPathCalls.length,
+      0,
+      "quickPathBrowseBtn must abort without calling add-folder-path when folderId switched during desktopPicker()",
+    );
+    const finalState = harness.backendCall<PluginStateSnapshot>("get-state");
+    assert.deepEqual(finalState.folders["folder-a"]!.attachedPaths, ["/courses/a/init.md"]);
+    assert.deepEqual(finalState.folders["folder-b"]!.attachedPaths, ["/courses/b/init.md"]);
+
+    if (typeof cleanupPanel === "function") cleanupPanel();
+    disposeFrontend();
+    harness.disposeBackend();
+  } finally {
+    if (prevLh === undefined) delete (globalThis as { lh?: unknown }).lh;
+    else (globalThis as { lh?: unknown }).lh = prevLh;
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("Pass-2 #3 regression: auto primary + explicit secondary matching inferred primary deduplicates across formatCompactPillLabel, describeConfigHeader, and Side Panel Guardrails", async () => {
+  const cfg = {
+    primaryProfile: "auto" as const,
+    secondaryProfile: "applied-quant" as const,
+    targetDepth: "L4" as const,
+    familiarityHint: "working" as const,
+  };
+  const inferred = { primaryProfile: "applied-quant" as const };
+
+  // 1. formatCompactPillLabel (standalone and folder-prefixed, including when inferred carries another secondary)
+  assert.equal(formatCompactPillLabel(cfg, inferred), "Auto→Applied Quant · L4");
+  assert.equal(formatCompactPillLabel(cfg, inferred, "Quant Lab"), "Quant Lab · Quant·L4");
+  assert.equal(
+    formatCompactPillLabel(cfg, { primaryProfile: "applied-quant", secondaryProfile: "model-conditional" }),
+    "Auto→Applied Quant · L4",
+  );
+
+  // 2. describeConfigHeader inside assemblePromptBundle (Teacher + Practice) matches body blending rule
+  const bundle = assemblePromptBundle(cfg, { inferredFromProbe: inferred });
+  assert.match(bundle.teacher!, /Active configuration: primary=auto \| inferred=applied-quant \| depth=L4/);
+  assert.doesNotMatch(bundle.teacher!, /secondary=applied-quant/);
+  assert.doesNotMatch(bundle.teacher!, /### Blending Rule/);
+  assert.match(bundle.practice!, /Active configuration: primary=auto \| inferred=applied-quant \| depth=L4/);
+  assert.doesNotMatch(bundle.practice!, /secondary=applied-quant/);
+  assert.doesNotMatch(bundle.practice!, /### Blending Rule/);
+
+  // 3. Live Side Panel Guardrails checklist, profile badge, and top-bar pill
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lh-dp-dedup-"));
+  const dataDir = path.join(tempRoot, "data");
+  try {
+    const probeMessages = [
+      {
+        id: "m_probe",
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "call_probe_dedup",
+            name: "probe_done",
+            arguments: {
+              assessment: {
+                strands: [{ strand: "numerics", assessment: "ready" }],
+                summary:
+                  "Domain Pedagogy Recommendation: primaryProfile=applied-quant, secondaryProfile=none — Quantitative engineering problem.",
+              },
+            },
+          },
+        ],
+      },
+    ];
+
+    const harness = createFrontendHarness({
+      dataDir,
+      learning: {
+        getSession() {
+          return { id: "chat_dedup", messages: probeMessages };
+        },
+      },
+    });
+
+    harness.backendCall("set-session-config", {
+      sessionId: "chat_dedup",
+      config: cfg,
+    });
+
+    const disposeFrontend = await activateFrontend(harness.frontendCtx);
+    const doc = new MockDocument();
+    const target = {} as PluginSurfaceTarget;
+    const panelContainer = doc.createElement("div");
+    const panelSignal = new AbortController();
+    const cleanupPanel = harness.sidePanelDef!.mount(panelContainer as unknown as HTMLElement, {
+      surface: "session",
+      sessionId: "chat_dedup",
+      kind: "teaching",
+      surfaceTarget: target,
+      signal: panelSignal.signal,
+      view: makeMockSessionView("chat_dedup", target, probeMessages),
+    });
+
+    const topSlot = doc.createElement("div");
+    const topSignal = new AbortController();
+    const cleanupTop = harness.topBarDef!.mount(topSlot as unknown as HTMLElement, {
+      signal: topSignal.signal,
+      surfaceTarget: target,
+      readContext: () => ({
+        placement: "top-bar",
+        surface: "session",
+        sessionId: "chat_dedup",
+        kind: "teaching",
+        surfaceTarget: target,
+        view: makeMockSessionView("chat_dedup", target, probeMessages),
+      }),
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+
+    const checklistEl = panelContainer.findAll((el) => el.className === "lh-dp-checklist")[0]!;
+    const checklistItems = checklistEl.children.map((li) => li.textContent);
+    assert.equal(
+      checklistItems.some((item) => item.startsWith("Blend (")),
+      false,
+      "Side Panel Guardrails must NOT append a duplicate Blend item when explicit secondary matches inferred primary",
+    );
+    assert.equal(checklistItems.length, 4);
+
+    const profileBadge = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "badge" && String(w.props.text).includes("Applied Quant"),
+    )!;
+    assert.equal(profileBadge.props.text, "Auto→Applied Quant · L4");
+    assert.equal(topSlot.children[0]!.findText(), "Auto→Applied Quant · L4");
+
+    if (typeof cleanupTop === "function") cleanupTop();
     if (typeof cleanupPanel === "function") cleanupPanel();
     disposeFrontend();
     harness.disposeBackend();

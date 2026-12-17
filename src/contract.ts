@@ -140,6 +140,7 @@ export interface SessionPedagogySnapshot {
   defaults: SessionPedagogyConfig;
   folder: FolderContextConfig | null;
   folderId: string | null;
+  hostFolderId: string | null;
   bindingSource: FolderBindingSource;
   inferredFromProbe: InferredProfileRecommendation | null;
   isLegacyDefault: boolean;
@@ -1023,11 +1024,11 @@ export function formatCompactPillLabel(
     config.primaryProfile === "auto" && inferred
       ? inferred.primaryProfile
       : config.primaryProfile;
-  const effectiveSecondary =
+  const rawSecondary =
     config.secondaryProfile ??
-    (config.primaryProfile === "auto" && inferred?.secondaryProfile !== effectivePrimary
-      ? inferred?.secondaryProfile
-      : undefined);
+    (config.primaryProfile === "auto" ? inferred?.secondaryProfile : undefined);
+  const effectiveSecondary =
+    rawSecondary && rawSecondary !== effectivePrimary ? rawSecondary : undefined;
 
   const primaryShort =
     config.primaryProfile === "auto" && inferred

@@ -199,7 +199,8 @@ export function activate(ctx: BackendContext): () => void {
   }
 
   function sessionSnapshot(sessionId: string): SessionPedagogySnapshot {
-    const resolved = resolveForSession(sessionId);
+    const hostFolderId = discoverHostSessionFolderId(ctx.learning, sessionId);
+    const resolved = resolveSessionContext(state, sessionId, hostFolderId);
     const { inferredFromProbe, assumptions } = inspectSessionTranscript(sessionId);
     const previews = assemblePromptBundle(resolved.config, {
       inferredFromProbe,
@@ -214,6 +215,7 @@ export function activate(ctx: BackendContext): () => void {
       defaults: cloneConfig(state.defaults),
       folder: resolved.folder,
       folderId: resolved.folderId,
+      hostFolderId,
       bindingSource: resolved.bindingSource,
       inferredFromProbe,
       isLegacyDefault: isLegacyDefaultConfig(resolved.config),
