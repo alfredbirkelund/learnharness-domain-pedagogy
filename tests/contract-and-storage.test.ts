@@ -471,9 +471,15 @@ test("storage startup is nonwriting, migrates v1 on read without rewriting, refu
     assert.throws(() => writeStoredStateAtomic(dataDir, toSave), /symlink/);
     fs.rmSync(file);
 
-    // Failed atomic rename (directory at target) leaves no tmp files behind.
+    // Target path is a directory -> rejected BEFORE creating any temp file (even in a read-only dir).
     fs.mkdirSync(file);
-    assert.throws(() => writeStoredStateAtomic(dataDir, toSave));
+    const nonRoot = typeof process.getuid === "function" ? process.getuid() !== 0 : false;
+    if (nonRoot) fs.chmodSync(dataDir, 0o500);
+    try {
+      assert.throws(() => writeStoredStateAtomic(dataDir, toSave), /not a regular file/);
+    } finally {
+      if (nonRoot) fs.chmodSync(dataDir, 0o700);
+    }
     assert.deepEqual(fs.readdirSync(dataDir), [STATE_FILENAME]);
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });

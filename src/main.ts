@@ -68,7 +68,9 @@ interface DesktopBridge {
 
 function getDesktopFolderPicker(): (() => Promise<string | null>) | null {
   const lh = (globalThis as { lh?: DesktopBridge }).lh;
-  return typeof lh?.chooseAttachmentFolder === "function" ? lh.chooseAttachmentFolder : null;
+  return typeof lh?.chooseAttachmentFolder === "function"
+    ? () => lh.chooseAttachmentFolder!()
+    : null;
 }
 
 function profileOptions(): PluginSelectOption[] {
@@ -109,6 +111,31 @@ function folderSelectOptions(folders: Record<string, FolderContextConfig>): Plug
     options.push({ value: folder.folderId, label: `${folder.name} (${folder.folderId})` });
   }
   return options;
+}
+
+function resolveFolderSelectProps(
+  currentState: PluginStateSnapshot,
+  currentSession: SessionPedagogySnapshot,
+): { options: PluginSelectOption[]; value: string } {
+  const options = folderSelectOptions(currentState.folders);
+  const candidate = currentSession.folderId ?? "";
+  const stateMayLagSession =
+    currentSession.revision > currentState.revision ||
+    (currentState.revision === 0 && Object.keys(currentState.folders).length === 0);
+  if (
+    candidate &&
+    currentSession.folder &&
+    currentSession.folder.folderId === candidate &&
+    stateMayLagSession &&
+    !options.some((opt) => opt.value === candidate)
+  ) {
+    options.push({
+      value: candidate,
+      label: `${currentSession.folder.name} (${candidate})`,
+    });
+  }
+  const value = options.some((opt) => opt.value === candidate) ? candidate : "";
+  return { options, value };
 }
 
 function parentTopicOptions(items: readonly SyllabusItem[]): PluginSelectOption[] {
@@ -383,6 +410,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
     let previewAgent: PluginAgentKind = "teacher";
     let folderPreviewAgent: PluginAgentKind = "teacher";
     let saving = false;
+    let settingsSaveToken = 0;
 
     interface FolderEditorDraft {
       isNew: boolean;
@@ -397,8 +425,15 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
     }
 
     let editorDraft: FolderEditorDraft | null = null;
+    let lastRenderedEditorDraft: FolderEditorDraft | null = null;
+    let lastRenderedEditorSaving: boolean | null = null;
+    let renderedDraftPathsKey: string | null = null;
+    let renderedDraftPathsDisabled: boolean | null = null;
+    let lastFolderPreviewAgent: PluginAgentKind | null = null;
+    let lastFolderPreviewText: string | null = null;
     const dynamicDisposers: (() => void)[] = [];
     const draftPathDisposers: (() => void)[] = [];
+    const draftPathButtons: PluginWidgetHandle<PluginButtonProps>[] = [];
 
     const clearDynamic = (list: (() => void)[]) => {
       list.splice(0).forEach((fn) => {
@@ -454,6 +489,8 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
     };
 
     const saveDefaults = async (patch: Partial<SessionPedagogyConfig>) => {
+      if (saving || disposed || signal.aborted) return;
+      const token = ++settingsSaveToken;
       saving = true;
       setError(null);
       render();
@@ -468,11 +505,13 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         const accepted = await ctx.call<PluginStateSnapshot>("set-defaults", { config: merged });
         applyState(accepted);
       } catch (error) {
-        if (!signal.aborted) setError(errorMessage(error));
+        if (!disposed && !signal.aborted) setError(errorMessage(error));
         throw error;
       } finally {
-        saving = false;
-        if (!signal.aborted) render();
+        if (settingsSaveToken === token) {
+          saving = false;
+          if (!disposed && !signal.aborted) render();
+        }
       }
     };
 
@@ -550,6 +589,8 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         size: "sm",
         disabled: isLegacyDefaultConfig(state.defaults),
         async onClick() {
+          if (saving || disposed || signal.aborted) return;
+          const token = ++settingsSaveToken;
           saving = true;
           setError(null);
           render();
@@ -557,10 +598,12 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
             const accepted = await ctx.call<PluginStateSnapshot>("reset-defaults");
             applyState(accepted);
           } catch (error) {
-            if (!signal.aborted) setError(errorMessage(error));
+            if (!disposed && !signal.aborted) setError(errorMessage(error));
           } finally {
-            saving = false;
-            if (!signal.aborted) render();
+            if (settingsSaveToken === token) {
+              saving = false;
+              if (!disposed && !signal.aborted) render();
+            }
           }
         },
       },
@@ -610,12 +653,15 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         onChange(value) {
           if (!editorDraft) return;
           editorDraft.name = value;
+          folderNameInput.update({ value });
           if (editorDraft.isNew && !editorDraft.idManuallyEdited) {
             editorDraft.folderId = value.trim()
               ? slugifyEntityId(value, Object.keys(state.folders), "course-folder")
               : "";
+            folderIdInput.update({ value: editorDraft.folderId });
           }
-          renderEditor();
+          syncEditorMeta();
+          renderEditorPreview();
         },
       },
       { signal },
@@ -631,7 +677,9 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
           if (!editorDraft || !editorDraft.isNew) return;
           editorDraft.idManuallyEdited = true;
           editorDraft.folderId = value;
-          renderEditor();
+          folderIdInput.update({ value });
+          syncEditorMeta();
+          renderEditorPreview();
         },
       },
       { signal },
@@ -645,14 +693,30 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         options: profileOptions(),
         onChange(value) {
           if (!editorDraft) return;
-          editorDraft.pedagogy = {
-            ...editorDraft.pedagogy,
+          const draft = editorDraft;
+          draft.pedagogy = {
+            ...draft.pedagogy,
             primaryProfile: value as DomainPedagogyProfile,
           };
-          if (editorDraft.pedagogy.secondaryProfile === editorDraft.pedagogy.primaryProfile) {
-            delete editorDraft.pedagogy.secondaryProfile;
+          if (draft.pedagogy.secondaryProfile === draft.pedagogy.primaryProfile) {
+            delete draft.pedagogy.secondaryProfile;
           }
-          renderEditor();
+          folderPrimarySelect.update({ value: draft.pedagogy.primaryProfile });
+          folderPrimaryField.hint.textContent = PROFILE_META[draft.pedagogy.primaryProfile].disciplines;
+          const secOpts = secondaryOptions(draft.pedagogy.primaryProfile);
+          const secVal =
+            draft.pedagogy.secondaryProfile &&
+            secOpts.some((opt) => opt.value === draft.pedagogy.secondaryProfile)
+              ? draft.pedagogy.secondaryProfile
+              : "none";
+          folderSecondarySelect.update({
+            value: secVal,
+            options: secOpts,
+          });
+          folderSecondaryField.hint.textContent = draft.pedagogy.secondaryProfile
+            ? `Adds ${PROFILE_META[draft.pedagogy.secondaryProfile].shortLabel} check primitives.`
+            : "Optional secondary discipline lens.";
+          renderEditorPreview();
         },
       },
       { signal },
@@ -666,11 +730,22 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         options: secondaryOptions(DEFAULT_PEDAGOGY_CONFIG.primaryProfile),
         onChange(value) {
           if (!editorDraft) return;
-          const next = cloneConfig(editorDraft.pedagogy);
+          const draft = editorDraft;
+          const next = cloneConfig(draft.pedagogy);
           if (value === "none") delete next.secondaryProfile;
           else next.secondaryProfile = value as ConcreteDomainProfile;
-          editorDraft.pedagogy = next;
-          renderEditor();
+          draft.pedagogy = next;
+          const secOpts = secondaryOptions(draft.pedagogy.primaryProfile);
+          const secVal =
+            draft.pedagogy.secondaryProfile &&
+            secOpts.some((opt) => opt.value === draft.pedagogy.secondaryProfile)
+              ? draft.pedagogy.secondaryProfile
+              : "none";
+          folderSecondarySelect.update({ value: secVal, options: secOpts });
+          folderSecondaryField.hint.textContent = draft.pedagogy.secondaryProfile
+            ? `Adds ${PROFILE_META[draft.pedagogy.secondaryProfile].shortLabel} check primitives.`
+            : "Optional secondary discipline lens.";
+          renderEditorPreview();
         },
       },
       { signal },
@@ -688,7 +763,9 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
             ...editorDraft.pedagogy,
             targetDepth: value as TargetDepth,
           };
-          renderEditor();
+          folderDepthControl.update({ value: editorDraft.pedagogy.targetDepth });
+          folderDepthField.hint.textContent = DEPTH_META[editorDraft.pedagogy.targetDepth].description;
+          renderEditorPreview();
         },
       },
       { signal },
@@ -706,7 +783,10 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
             ...editorDraft.pedagogy,
             familiarityHint: value as FamiliarityHint,
           };
-          renderEditor();
+          folderFamiliaritySelect.update({ value: editorDraft.pedagogy.familiarityHint });
+          folderFamiliarityField.hint.textContent =
+            FAMILIARITY_META[editorDraft.pedagogy.familiarityHint].description;
+          renderEditorPreview();
         },
       },
       { signal },
@@ -724,7 +804,8 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
           onChange(value) {
             if (!editorDraft) return;
             editorDraft.instructions = value;
-            renderEditor();
+            folderInstructionsInput.update({ value });
+            renderEditorPreview();
           },
         },
         { signal },
@@ -754,7 +835,9 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
           editorDraft.attachedPaths = [...editorDraft.attachedPaths, clean];
         }
         editorDraft.pathInput = "";
-        renderEditor();
+        draftPathInput.update({ value: "" });
+        renderEditorPaths();
+        renderEditorPreview();
       } catch (error) {
         setFolderError(errorMessage(error));
       }
@@ -767,7 +850,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         variant: "outline",
         size: "sm",
         onClick() {
-          if (!editorDraft) return;
+          if (!editorDraft || saving) return;
           addDraftPath(editorDraft.pathInput);
         },
       },
@@ -784,8 +867,12 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
           variant: "ghost",
           size: "sm",
           async onClick() {
+            if (saving || disposed || signal.aborted || !editorDraft) return;
+            const activeDraft = editorDraft;
             const selected = await desktopPicker();
-            if (signal.aborted || !selected) return;
+            if (editorDraft !== activeDraft || saving || disposed || signal.aborted || !selected) {
+              return;
+            }
             addDraftPath(selected);
           },
         },
@@ -802,10 +889,12 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         variant: "default",
         size: "sm",
         async onClick() {
-          if (!editorDraft) return;
+          if (!editorDraft || saving || disposed || signal.aborted) return;
           const draft = editorDraft;
           const trimmedName = draft.name.trim();
-          const finalId = draft.folderId.trim() || (trimmedName ? slugifyEntityId(trimmedName, Object.keys(state.folders), "course-folder") : "");
+          const finalId =
+            draft.folderId.trim() ||
+            (trimmedName ? slugifyEntityId(trimmedName, Object.keys(state.folders), "course-folder") : "");
           if (!trimmedName) {
             setFolderError("Folder name is required.");
             return;
@@ -818,27 +907,34 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
             setFolderError(`A folder context with ID "${finalId}" already exists.`);
             return;
           }
+          const token = ++settingsSaveToken;
           saving = true;
           setFolderError(null);
           render();
           try {
+            const folderPayload: Record<string, unknown> = {
+              folderId: finalId,
+              name: trimmedName,
+              pedagogy: draft.pedagogy,
+              instructions: draft.instructions,
+              attachedPaths: draft.attachedPaths,
+            };
+            // Omit syllabusChecklist on existing-folder updates so concurrent Side Panel checklist edits are preserved atomically.
+            if (draft.isNew) {
+              folderPayload.syllabusChecklist = draft.syllabusChecklist;
+            }
             const accepted = await ctx.call<PluginStateSnapshot>("upsert-folder", {
-              folder: {
-                folderId: finalId,
-                name: trimmedName,
-                pedagogy: draft.pedagogy,
-                instructions: draft.instructions,
-                attachedPaths: draft.attachedPaths,
-                syllabusChecklist: draft.syllabusChecklist,
-              },
+              folder: folderPayload,
             });
             editorDraft = null;
             applyState(accepted);
           } catch (error) {
-            if (!signal.aborted) setFolderError(errorMessage(error));
+            if (!disposed && !signal.aborted) setFolderError(errorMessage(error));
           } finally {
-            saving = false;
-            if (!signal.aborted) render();
+            if (settingsSaveToken === token) {
+              saving = false;
+              if (!disposed && !signal.aborted) render();
+            }
           }
         },
       },
@@ -852,6 +948,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         variant: "outline",
         size: "sm",
         onClick() {
+          if (saving) return;
           editorDraft = null;
           setFolderError(null);
           render();
@@ -868,7 +965,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         options: AGENT_OPTIONS,
         onChange(value) {
           folderPreviewAgent = value as PluginAgentKind;
-          renderEditor();
+          renderEditorPreview();
         },
       },
       { signal },
@@ -880,18 +977,17 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       { signal },
     );
 
-    function renderEditor(): void {
-      if (signal.aborted) return;
-      editorCard.hidden = !editorDraft;
-      if (!editorDraft) {
-        clearDynamic(draftPathDisposers);
-        draftPathsList.replaceChildren();
-        return;
-      }
-      const draft = editorDraft;
-      editorHeading.textContent = draft.isNew ? "New Folder Context" : `Edit Folder: ${draft.name || draft.folderId}`;
-      editorModeBadge.textContent = draft.isNew ? "creating" : draft.folderId;
+    function syncEditorMeta(): void {
+      if (signal.aborted || !editorDraft) return;
+      editorHeading.textContent = editorDraft.isNew
+        ? "New Folder Context"
+        : `Edit Folder: ${editorDraft.name || editorDraft.folderId}`;
+      editorModeBadge.textContent = editorDraft.isNew ? "creating" : editorDraft.folderId;
+    }
 
+    function syncEditorControls(): void {
+      if (signal.aborted || !editorDraft) return;
+      const draft = editorDraft;
       folderNameInput.update({ value: draft.name, disabled: saving });
       folderIdInput.update({
         value: draft.folderId,
@@ -900,9 +996,15 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       });
       folderPrimarySelect.update({ value: draft.pedagogy.primaryProfile, disabled: saving });
       folderPrimaryField.hint.textContent = PROFILE_META[draft.pedagogy.primaryProfile].disciplines;
+      const secOpts = secondaryOptions(draft.pedagogy.primaryProfile);
+      const secVal =
+        draft.pedagogy.secondaryProfile &&
+        secOpts.some((opt) => opt.value === draft.pedagogy.secondaryProfile)
+          ? draft.pedagogy.secondaryProfile
+          : "none";
       folderSecondarySelect.update({
-        value: draft.pedagogy.secondaryProfile ?? "none",
-        options: secondaryOptions(draft.pedagogy.primaryProfile),
+        value: secVal,
+        options: secOpts,
         disabled: saving,
       });
       folderSecondaryField.hint.textContent = draft.pedagogy.secondaryProfile
@@ -918,58 +1020,119 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       pickFolderBtn?.update({ disabled: saving });
       saveFolderBtn.update({ disabled: saving });
       cancelFolderBtn.update({ disabled: saving });
+    }
 
-      // Render attached path rows with clean disposers.
+    function renderEditorPaths(force = false): void {
+      if (signal.aborted) return;
+      if (!editorDraft) {
+        clearDynamic(draftPathDisposers);
+        draftPathButtons.length = 0;
+        draftPathsList.replaceChildren();
+        renderedDraftPathsKey = null;
+        renderedDraftPathsDisabled = null;
+        return;
+      }
+      const nextKey = JSON.stringify(editorDraft.attachedPaths);
+      if (!force && nextKey === renderedDraftPathsKey) {
+        if (renderedDraftPathsDisabled !== saving) {
+          for (const btn of draftPathButtons) {
+            btn.update({ disabled: saving });
+          }
+          renderedDraftPathsDisabled = saving;
+        }
+        return;
+      }
       clearDynamic(draftPathDisposers);
+      draftPathButtons.length = 0;
       draftPathsList.replaceChildren();
-      if (draft.attachedPaths.length === 0) {
+      renderedDraftPathsKey = nextKey;
+      renderedDraftPathsDisabled = saving;
+
+      if (editorDraft.attachedPaths.length === 0) {
         const empty = doc.createElement("p");
         empty.className = "lh-dp-muted";
         empty.textContent = "No attached paths yet.";
         draftPathsList.append(empty);
-      } else {
-        for (const filePath of draft.attachedPaths) {
-          const row = doc.createElement("div");
-          row.className = "lh-dp-path-row";
-          const code = doc.createElement("span");
-          code.className = "lh-dp-path-text";
-          code.textContent = filePath;
-          code.title = filePath;
-          const rmSlot = doc.createElement("span");
-          row.append(code, rmSlot);
-          draftPathsList.append(row);
-          const rmBtn = ctx.ui.mountButton(
-            rmSlot,
-            {
-              label: "Remove",
-              variant: "ghost",
-              size: "xs",
-              disabled: saving,
-              onClick() {
-                if (!editorDraft) return;
-                editorDraft.attachedPaths = editorDraft.attachedPaths.filter((p) => p !== filePath);
-                renderEditor();
-              },
-            },
-            { signal },
-          );
-          draftPathDisposers.push(() => rmBtn.dispose());
-        }
+        return;
       }
 
-      // Live compiled preview for the folder being edited.
+      for (const filePath of editorDraft.attachedPaths) {
+        const row = doc.createElement("div");
+        row.className = "lh-dp-path-row";
+        const code = doc.createElement("span");
+        code.className = "lh-dp-path-text";
+        code.textContent = filePath;
+        code.title = filePath;
+        const rmSlot = doc.createElement("span");
+        row.append(code, rmSlot);
+        draftPathsList.append(row);
+        const rmBtn = ctx.ui.mountButton(
+          rmSlot,
+          {
+            label: "Remove",
+            variant: "ghost",
+            size: "xs",
+            disabled: saving,
+            onClick() {
+              if (!editorDraft || saving) return;
+              editorDraft.attachedPaths = editorDraft.attachedPaths.filter((p) => p !== filePath);
+              renderEditorPaths();
+              renderEditorPreview();
+            },
+          },
+          { signal },
+        );
+        draftPathButtons.push(rmBtn);
+        draftPathDisposers.push(() => rmBtn.dispose());
+      }
+    }
+
+    function renderEditorPreview(): void {
+      if (signal.aborted || !editorDraft) return;
+      const draft = editorDraft;
+      const liveChecklist =
+        !draft.isNew && Object.hasOwn(state.folders, draft.folderId)
+          ? state.folders[draft.folderId]!.syllabusChecklist
+          : draft.syllabusChecklist;
       const previewFolder: FolderContextConfig = {
         folderId: draft.folderId.trim() || "preview-folder",
         name: draft.name.trim() || "Untitled Folder",
         pedagogy: draft.pedagogy,
         instructions: draft.instructions,
         attachedPaths: draft.attachedPaths,
-        syllabusChecklist: draft.syllabusChecklist,
+        syllabusChecklist: liveChecklist,
         updatedAt: "",
       };
       const compiled = assemblePromptBundle(draft.pedagogy, { folderContext: previewFolder });
-      folderPreviewTabs.update({ value: folderPreviewAgent });
-      folderPreviewMd.update({ text: previewMarkdownFor(compiled, folderPreviewAgent) });
+      const nextText = previewMarkdownFor(compiled, folderPreviewAgent);
+      if (lastFolderPreviewAgent !== folderPreviewAgent) {
+        folderPreviewTabs.update({ value: folderPreviewAgent });
+        lastFolderPreviewAgent = folderPreviewAgent;
+      }
+      if (lastFolderPreviewText !== nextText) {
+        folderPreviewMd.update({ text: nextText });
+        lastFolderPreviewText = nextText;
+      }
+    }
+
+    function renderEditor(): void {
+      if (signal.aborted) return;
+      editorCard.hidden = !editorDraft;
+      if (!editorDraft) {
+        lastRenderedEditorDraft = null;
+        lastRenderedEditorSaving = null;
+        lastFolderPreviewText = null;
+        renderEditorPaths();
+        return;
+      }
+      syncEditorMeta();
+      if (lastRenderedEditorDraft !== editorDraft || lastRenderedEditorSaving !== saving) {
+        syncEditorControls();
+        lastRenderedEditorDraft = editorDraft;
+        lastRenderedEditorSaving = saving;
+      }
+      renderEditorPaths();
+      renderEditorPreview();
     }
 
     function renderFolderList(): void {
@@ -1077,6 +1240,8 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
             size: "xs",
             disabled: saving,
             async onClick() {
+              if (saving || disposed || signal.aborted) return;
+              const token = ++settingsSaveToken;
               saving = true;
               setError(null);
               render();
@@ -1089,10 +1254,12 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
                 }
                 applyState(accepted);
               } catch (error) {
-                if (!signal.aborted) setError(errorMessage(error));
+                if (!disposed && !signal.aborted) setError(errorMessage(error));
               } finally {
-                saving = false;
-                if (!signal.aborted) render();
+                if (settingsSaveToken === token) {
+                  saving = false;
+                  if (!disposed && !signal.aborted) render();
+                }
               }
             },
           },
@@ -1135,6 +1302,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       stateListeners.delete(render);
       clearDynamic(dynamicDisposers);
       clearDynamic(draftPathDisposers);
+      draftPathButtons.length = 0;
       badgeHandle.dispose();
       resetHandle.dispose();
       rowsHandle.dispose();
@@ -1251,6 +1419,9 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       };
 
       let saving = false;
+      let activeSaveToken = 0;
+      let sessionReqSeq = 0;
+      let lastMountedFolderId: string | null = sessionData.folder?.folderId ?? null;
       let previewExpanded = false;
       let previewAgent: PluginAgentKind =
         view.phase === "practice" ? "practice" : view.phase === "probe" ? "prober" : "teacher";
@@ -1437,6 +1608,42 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         errorBanner.textContent = msg ?? "";
       };
 
+      function acceptSessionSnapshot(
+        next: SessionPedagogySnapshot,
+        expectedSeq?: number,
+      ): boolean {
+        if (disposed || signal.aborted) return false;
+        if (next.sessionId !== sessionId) return false;
+        if (expectedSeq !== undefined && expectedSeq !== sessionReqSeq) return false;
+        if (next.sessionId === sessionData.sessionId && next.revision < sessionData.revision) {
+          return false;
+        }
+        if (expectedSeq === undefined) {
+          // Accepted mutation supersedes any older in-flight get-session-state RPC.
+          sessionReqSeq += 1;
+        }
+        sessionData = next;
+        return true;
+      }
+
+      async function runPanelMutation(fn: () => Promise<void>): Promise<void> {
+        if (saving || disposed || signal.aborted) return;
+        const token = ++activeSaveToken;
+        saving = true;
+        setError(null);
+        render();
+        try {
+          await fn();
+        } catch (error) {
+          if (!disposed && !signal.aborted) setError(errorMessage(error));
+        } finally {
+          if (activeSaveToken === token) {
+            saving = false;
+            if (!disposed && !signal.aborted) render();
+          }
+        }
+      }
+
       const profileBadge = ctx.ui.mountBadge(
         profileBadgeSlot,
         { text: formatCompactPillLabel(sessionData.effective, sessionData.inferredFromProbe) },
@@ -1466,39 +1673,31 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         { signal },
       );
 
+      const initialFolderSelect = resolveFolderSelectProps(state, sessionData);
       const folderSelect = ctx.ui.mountSelect(
         folderSelectSlot,
         {
           label: "Folder / Course context",
-          value: sessionData.folderId ?? "",
-          options: folderSelectOptions(state.folders),
+          value: initialFolderSelect.value,
+          options: initialFolderSelect.options,
           disabled: saving,
           async onChange(value) {
-            saving = true;
-            setError(null);
-            render();
-            try {
+            if (saving) return;
+            await runPanelMutation(async () => {
               const accepted = await ctx.call<SessionPedagogySnapshot>("bind-session-folder", {
                 sessionId,
                 folderId: value || null,
               });
-              if (!signal.aborted) sessionData = accepted;
-            } catch (error) {
-              if (!signal.aborted) setError(errorMessage(error));
-            } finally {
-              saving = false;
-              if (!signal.aborted) render();
-            }
+              acceptSessionSnapshot(accepted);
+            });
           },
         },
         { signal },
       );
 
       const saveSessionPatch = async (patch: Partial<SessionPedagogyConfig>) => {
-        saving = true;
-        setError(null);
-        render();
-        try {
+        if (saving) return;
+        await runPanelMutation(async () => {
           const nextConfig: SessionPedagogyConfig = {
             ...cloneConfig(sessionData.effective),
             ...patch,
@@ -1510,15 +1709,8 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
             sessionId,
             config: nextConfig,
           });
-          if (!signal.aborted) {
-            sessionData = accepted;
-          }
-        } catch (error) {
-          if (!signal.aborted) setError(errorMessage(error));
-        } finally {
-          saving = false;
-          if (!signal.aborted) render();
-        }
+          acceptSessionSnapshot(accepted);
+        });
       };
 
       const primarySelect: PluginFocusableWidgetHandle<PluginSelectProps> = ctx.ui.mountSelect(
@@ -1533,12 +1725,18 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         { signal },
       );
 
+      const initialSecondaryOpts = secondaryOptions(sessionData.effective.primaryProfile);
+      const initialSecondaryVal =
+        sessionData.effective.secondaryProfile &&
+        initialSecondaryOpts.some((opt) => opt.value === sessionData.effective.secondaryProfile)
+          ? sessionData.effective.secondaryProfile
+          : "none";
       const secondarySelect: PluginFocusableWidgetHandle<PluginSelectProps> = ctx.ui.mountSelect(
         secondaryField.slot,
         {
           label: "Secondary blend",
-          value: sessionData.effective.secondaryProfile ?? "none",
-          options: secondaryOptions(sessionData.effective.primaryProfile),
+          value: initialSecondaryVal,
+          options: initialSecondaryOpts,
           disabled: saving,
           onChange: (value) =>
             saveSessionPatch({
@@ -1582,20 +1780,13 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
           size: "sm",
           disabled: !sessionData.hasOverride,
           async onClick() {
-            saving = true;
-            setError(null);
-            render();
-            try {
+            if (saving) return;
+            await runPanelMutation(async () => {
               const accepted = await ctx.call<SessionPedagogySnapshot>("clear-session-config", {
                 sessionId,
               });
-              if (!signal.aborted) sessionData = accepted;
-            } catch (error) {
-              if (!signal.aborted) setError(errorMessage(error));
-            } finally {
-              saving = false;
-              if (!signal.aborted) render();
-            }
+              acceptSessionSnapshot(accepted);
+            });
           },
         },
         { signal },
@@ -1609,6 +1800,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
           size: "sm",
           disabled: true,
           async onClick() {
+            if (saving) return;
             const rec = sessionData.inferredFromProbe;
             if (!rec) return;
             await saveSessionPatch({
@@ -1647,6 +1839,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       );
 
       const addPanelPath = async (rawPath: string) => {
+        if (saving || disposed || signal.aborted) return;
         const fid = sessionData.folderId;
         if (!fid) return;
         let clean: string;
@@ -1656,10 +1849,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
           setError(errorMessage(error));
           return;
         }
-        saving = true;
-        setError(null);
-        render();
-        try {
+        await runPanelMutation(async () => {
           const accepted = await ctx.call<PluginStateSnapshot>("add-folder-path", {
             folderId: fid,
             path: clean,
@@ -1667,12 +1857,21 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
           quickPathDraft = "";
           applyState(accepted);
           await reloadSession();
-        } catch (error) {
-          if (!signal.aborted) setError(errorMessage(error));
-        } finally {
-          saving = false;
-          if (!signal.aborted) render();
-        }
+        });
+      };
+
+      const removePanelPath = async (filePath: string) => {
+        if (saving || disposed || signal.aborted) return;
+        const fid = sessionData.folderId;
+        if (!fid) return;
+        await runPanelMutation(async () => {
+          const accepted = await ctx.call<PluginStateSnapshot>("remove-folder-path", {
+            folderId: fid,
+            path: filePath,
+          });
+          applyState(accepted);
+          await reloadSession();
+        });
       };
 
       const quickPathAddBtn = ctx.ui.mountButton(
@@ -1696,8 +1895,9 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
             variant: "ghost",
             size: "sm",
             async onClick() {
+              if (saving || disposed || signal.aborted) return;
               const picked = await desktopPicker();
-              if (signal.aborted || !picked) return;
+              if (saving || disposed || signal.aborted || !picked) return;
               await addPanelPath(picked);
             },
           },
@@ -1710,44 +1910,30 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       // Syllabus tree controller + host mountTree widget
       const treeController = new SyllabusTreeController({
         async onCycleStatus(itemId) {
+          if (saving || disposed || signal.aborted) return;
           const fid = sessionData.folderId;
-          if (!fid || saving) return;
-          saving = true;
-          setError(null);
-          render();
-          try {
+          if (!fid) return;
+          await runPanelMutation(async () => {
             const accepted = await ctx.call<PluginStateSnapshot>("cycle-syllabus-item-status", {
               folderId: fid,
               itemId,
             });
             applyState(accepted);
             await reloadSession();
-          } catch (error) {
-            if (!signal.aborted) setError(errorMessage(error));
-          } finally {
-            saving = false;
-            if (!signal.aborted) render();
-          }
+          });
         },
         async onRemove(itemId) {
+          if (saving || disposed || signal.aborted) return;
           const fid = sessionData.folderId;
-          if (!fid || saving) return;
-          saving = true;
-          setError(null);
-          render();
-          try {
+          if (!fid) return;
+          await runPanelMutation(async () => {
             const accepted = await ctx.call<PluginStateSnapshot>("remove-syllabus-item", {
               folderId: fid,
               itemId,
             });
             applyState(accepted);
             await reloadSession();
-          } catch (error) {
-            if (!signal.aborted) setError(errorMessage(error));
-          } finally {
-            saving = false;
-            if (!signal.aborted) render();
-          }
+          });
         },
         onSelect() {
           renderSelectedTopic();
@@ -1801,8 +1987,9 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
           value: newTopicParentId,
           options: parentTopicOptions(sessionData.folder?.syllabusChecklist ?? []),
           onChange(value) {
-            newTopicParentId = value;
-            addTopicParentSelect.update({ value });
+            const opts = parentTopicOptions(sessionData.folder?.syllabusChecklist ?? []);
+            newTopicParentId = opts.some((opt) => opt.value === value) ? value : "";
+            addTopicParentSelect.update({ value: newTopicParentId, options: opts });
           },
         },
         { signal },
@@ -1815,6 +2002,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
           variant: "outline",
           size: "sm",
           async onClick() {
+            if (saving || disposed || signal.aborted) return;
             const fid = sessionData.folderId;
             if (!fid || !sessionData.folder) return;
             const title = newTopicTitle.trim();
@@ -1836,16 +2024,14 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
               sessionData.folder.syllabusChecklist.map((item) => item.id),
               "topic",
             );
-            saving = true;
-            setError(null);
-            render();
-            try {
+            const parentId = newTopicParentId;
+            await runPanelMutation(async () => {
               const accepted = await ctx.call<PluginStateSnapshot>("upsert-syllabus-item", {
                 folderId: fid,
                 item: {
                   id,
                   title,
-                  ...(newTopicParentId ? { parentId: newTopicParentId } : {}),
+                  ...(parentId ? { parentId } : {}),
                   attachedPaths,
                   status: "queued",
                 },
@@ -1855,19 +2041,19 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
               newTopicParentId = "";
               applyState(accepted);
               await reloadSession();
-            } catch (error) {
-              if (!signal.aborted) setError(errorMessage(error));
-            } finally {
-              saving = false;
-              if (!signal.aborted) render();
-            }
+            });
           },
         },
         { signal },
       );
 
       const panelPathDisposers: (() => void)[] = [];
-      const clearPanelPathDisposers = () => {
+      const panelPathButtons: PluginWidgetHandle<PluginButtonProps>[] = [];
+      let renderedPanelPathsFolderId: string | null = null;
+      let renderedPanelPathsKey: string | null = null;
+      let renderedPanelPathsDisabled: boolean | null = null;
+
+      const clearPanelPaths = () => {
         panelPathDisposers.splice(0).forEach((fn) => {
           try {
             fn();
@@ -1875,9 +2061,15 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
             // Ignore stale cleanup.
           }
         });
+        panelPathButtons.length = 0;
+        panelPathList.replaceChildren();
+        renderedPanelPathsFolderId = null;
+        renderedPanelPathsKey = null;
+        renderedPanelPathsDisabled = null;
       };
 
       let regimeMarkdownHandle: PluginWidgetHandle<PluginMarkdownProps> | undefined;
+      let lastAssumptionsRenderKey: string | null = null;
       let previewTabsInDisclosure: PluginWidgetHandle<PluginSelectProps> | undefined;
       let previewMdInDisclosure: PluginWidgetHandle<PluginMarkdownProps> | undefined;
 
@@ -1960,8 +2152,8 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         selectedTopicNote.textContent = parts.join(" · ");
       }
 
-      function updateSyllabusTree(): void {
-        const items = sessionData.folder?.syllabusChecklist ?? [];
+      function updateSyllabusTree(itemsOverride?: readonly SyllabusItem[]): void {
+        const items = itemsOverride ?? (sessionData.folder?.syllabusChecklist ?? []);
         syllabusTreeHandle?.update(treeController.buildTreeProps(items, saving));
         treeEmptyNote.hidden = items.length > 0;
         treeScroller.hidden = items.length === 0;
@@ -1969,12 +2161,32 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       }
 
       function renderPanelPaths(): void {
-        clearPanelPathDisposers();
-        panelPathList.replaceChildren();
         const folder = sessionData.folder;
-        if (!folder) return;
+        if (!folder) {
+          clearPanelPaths();
+          return;
+        }
 
         pathsCount.textContent = `${folder.attachedPaths.length} bound`;
+        const nextKey = JSON.stringify(folder.attachedPaths);
+        if (
+          renderedPanelPathsFolderId === folder.folderId &&
+          renderedPanelPathsKey === nextKey
+        ) {
+          if (renderedPanelPathsDisabled !== saving) {
+            for (const btn of panelPathButtons) {
+              btn.update({ disabled: saving });
+            }
+            renderedPanelPathsDisabled = saving;
+          }
+          return;
+        }
+
+        clearPanelPaths();
+        renderedPanelPathsFolderId = folder.folderId;
+        renderedPanelPathsKey = nextKey;
+        renderedPanelPathsDisabled = saving;
+
         if (folder.attachedPaths.length === 0) {
           const empty = doc.createElement("p");
           empty.className = "lh-dp-muted";
@@ -2001,49 +2213,35 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
               variant: "ghost",
               size: "xs",
               disabled: saving,
-              async onClick() {
-                if (!sessionData.folderId) return;
-                saving = true;
-                setError(null);
-                render();
-                try {
-                  const accepted = await ctx.call<PluginStateSnapshot>("remove-folder-path", {
-                    folderId: sessionData.folderId,
-                    path: filePath,
-                  });
-                  applyState(accepted);
-                  await reloadSession();
-                } catch (error) {
-                  if (!signal.aborted) setError(errorMessage(error));
-                } finally {
-                  saving = false;
-                  if (!signal.aborted) render();
-                }
-              },
+              onClick: () => removePanelPath(filePath),
             },
             { signal },
           );
+          panelPathButtons.push(rmBtn);
           panelPathDisposers.push(() => rmBtn.dispose());
         }
       }
 
       function renderAssumptionsBox(entries: readonly AssumptionsRegimeEntry[]): void {
-        regimeMarkdownHandle?.dispose();
-        regimeMarkdownHandle = undefined;
-        regimeLiveSlot.replaceChildren();
-
         if (entries.length === 0) {
-          const empty = doc.createElement("p");
-          empty.className = "lh-dp-muted";
           const visualProfile = effectiveVisualProfile(
             sessionData.effective,
             sessionData.inferredFromProbe,
           );
-          empty.textContent =
+          const emptyText =
             visualProfile === "model-conditional"
               ? "No Assumptions & Regime Box in this transcript yet. On the next Teacher turn, the tutor will state an explicit Assumptions & Regime Box before deriving any result."
               : "No explicit Assumptions & Regime Box detected in this transcript yet. Boxes emitted by the tutor appear here automatically.";
+          const nextKey = `empty:${emptyText}`;
+          if (lastAssumptionsRenderKey === nextKey) return;
+          regimeMarkdownHandle?.dispose();
+          regimeMarkdownHandle = undefined;
+          regimeLiveSlot.replaceChildren();
+          const empty = doc.createElement("p");
+          empty.className = "lh-dp-muted";
+          empty.textContent = emptyText;
           regimeLiveSlot.append(empty);
+          lastAssumptionsRenderKey = nextKey;
           return;
         }
 
@@ -2051,11 +2249,21 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
           .slice(0, 2)
           .map((entry) => `**${entry.title}**\n\n${entry.markdown}`)
           .join("\n\n---\n\n");
-        regimeMarkdownHandle = ctx.ui.mountMarkdown(
-          regimeLiveSlot,
-          { text: combined },
-          { signal },
-        );
+        const nextKey = `md:${combined}`;
+        if (lastAssumptionsRenderKey === nextKey && regimeMarkdownHandle) {
+          return;
+        }
+        if (regimeMarkdownHandle) {
+          regimeMarkdownHandle.update({ text: combined });
+        } else {
+          regimeLiveSlot.replaceChildren();
+          regimeMarkdownHandle = ctx.ui.mountMarkdown(
+            regimeLiveSlot,
+            { text: combined },
+            { signal },
+          );
+        }
+        lastAssumptionsRenderKey = nextKey;
       }
 
       function render(): void {
@@ -2089,10 +2297,11 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
                 : undefined,
         });
 
-        // Folder binding card
+        // Folder binding card (always pass a value guaranteed to exist in options per validateSelect).
+        const folderSelectProps = resolveFolderSelectProps(state, sessionData);
         folderSelect.update({
-          value: sessionData.folderId ?? "",
-          options: folderSelectOptions(state.folders),
+          value: folderSelectProps.value,
+          options: folderSelectProps.options,
           disabled: saving,
         });
         if (folder) {
@@ -2135,9 +2344,14 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
             ? `Inferred from probe_done: ${PROFILE_META[inferred.primaryProfile].label}${inferred.secondaryProfile ? ` + ${PROFILE_META[inferred.secondaryProfile].shortLabel}` : ""}.`
             : `${PROFILE_META[cfg.primaryProfile].disciplines}.`;
 
+        const secOpts = secondaryOptions(cfg.primaryProfile);
+        const secVal =
+          cfg.secondaryProfile && secOpts.some((opt) => opt.value === cfg.secondaryProfile)
+            ? cfg.secondaryProfile
+            : "none";
         secondarySelect.update({
-          value: cfg.secondaryProfile ?? "none",
-          options: secondaryOptions(cfg.primaryProfile),
+          value: secVal,
+          options: secOpts,
           disabled: saving,
         });
         secondaryField.hint.textContent = cfg.secondaryProfile
@@ -2171,10 +2385,17 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
             : "Pin inferred profile",
         });
 
-        // Attached Materials & Syllabus Checklist cards (when bound to a folder)
-        pathsCard.hidden = !folder;
-        syllabusCard.hidden = !folder;
+        // Attached Materials & Syllabus Checklist cards (when bound to a folder).
+        const nextFolderId = folder?.folderId ?? null;
         if (folder) {
+          if (lastMountedFolderId !== null && lastMountedFolderId !== nextFolderId) {
+            treeController.reset();
+            newTopicParentId = "";
+          }
+          lastMountedFolderId = nextFolderId;
+          pathsCard.hidden = false;
+          syllabusCard.hidden = false;
+
           quickPathInput.update({ value: quickPathDraft, disabled: saving });
           quickPathAddBtn.update({ disabled: saving });
           quickPathBrowseBtn?.update({ disabled: saving });
@@ -2195,9 +2416,22 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
             disabled: saving,
           });
           addTopicBtn.update({ disabled: saving });
-          updateSyllabusTree();
+          updateSyllabusTree(folder.syllabusChecklist);
         } else {
-          clearPanelPathDisposers();
+          if (lastMountedFolderId !== null) {
+            treeController.reset();
+            updateSyllabusTree([]);
+            newTopicParentId = "";
+            lastMountedFolderId = null;
+          } else {
+            treeEmptyNote.hidden = false;
+            treeScroller.hidden = true;
+            selectedTopicNote.hidden = true;
+            selectedTopicNote.textContent = "";
+          }
+          clearPanelPaths();
+          pathsCard.hidden = true;
+          syllabusCard.hidden = true;
         }
 
         regimeMeta.textContent =
@@ -2234,6 +2468,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       let reloadInFlight: Promise<void> | null = null;
       let reloadQueued = false;
       async function reloadSession(): Promise<void> {
+        if (disposed || signal.aborted) return;
         if (reloadInFlight) {
           reloadQueued = true;
           return reloadInFlight;
@@ -2241,16 +2476,20 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         reloadInFlight = (async () => {
           do {
             reloadQueued = false;
+            const reqSeq = ++sessionReqSeq;
             try {
               const fresh = await ctx.call<SessionPedagogySnapshot>("get-session-state", { sessionId });
-              if (signal.aborted) return;
-              sessionData = fresh;
-              setError(null);
-              render();
+              if (disposed || signal.aborted) return;
+              if (acceptSessionSnapshot(fresh, reqSeq)) {
+                setError(null);
+                render();
+              }
             } catch (error) {
-              if (!signal.aborted) setError(errorMessage(error));
+              if (!disposed && !signal.aborted && reqSeq === sessionReqSeq) {
+                setError(errorMessage(error));
+              }
             }
-          } while (reloadQueued && !signal.aborted);
+          } while (reloadQueued && !disposed && !signal.aborted);
         })().finally(() => {
           reloadInFlight = null;
         });
@@ -2272,7 +2511,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       return () => {
         stateListeners.delete(onGlobalState);
         transcriptListeners.delete(onTranscriptUpdate);
-        clearPanelPathDisposers();
+        clearPanelPaths();
         profileBadge.dispose();
         scopeBadge.dispose();
         phaseBadge.dispose();
@@ -2346,18 +2585,14 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
           initialCtx && initialCtx.surface === "session"
             ? extractProbeRecommendation(initialCtx.view.messages)
             : null;
-        let hostResolvedFolder: FolderContextConfig | null = null;
+        let hostFolderId: string | null = null;
+        let pillReqSeq = 0;
 
         const updatePill = () => {
-          if (signal.aborted) return;
-          const resolved = resolveSessionContext(state, sessionId);
-          const effectiveFolder = resolved.folder ?? hostResolvedFolder;
-          const config =
-            resolved.hasOverride
-              ? resolved.config
-              : effectiveFolder
-                ? effectiveFolder.pedagogy
-                : resolved.config;
+          if (disposed || signal.aborted) return;
+          const resolved = resolveSessionContext(state, sessionId, hostFolderId);
+          const effectiveFolder = resolved.folder;
+          const config = resolved.config;
           const visual = effectiveVisualProfile(config, inferred);
           const passthrough = isLegacyPassthrough(config, effectiveFolder);
           text.textContent = formatCompactPillLabel(config, inferred, effectiveFolder?.name);
@@ -2381,13 +2616,14 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         };
 
         const syncFromSessionRpc = () => {
-          if (!sessionId) return;
+          if (!sessionId || disposed || signal.aborted) return;
+          const reqSeq = ++pillReqSeq;
           void ctx
             .call<SessionPedagogySnapshot>("get-session-state", { sessionId })
             .then((snap) => {
-              if (signal.aborted) return;
+              if (disposed || signal.aborted || reqSeq !== pillReqSeq) return;
               inferred = snap.inferredFromProbe;
-              hostResolvedFolder = snap.bindingSource === "host" ? snap.folder : null;
+              hostFolderId = snap.bindingSource === "host" ? snap.folderId : null;
               updatePill();
             })
             .catch(() => {});

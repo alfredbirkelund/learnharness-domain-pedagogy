@@ -72,6 +72,9 @@ export function writeStoredStateAtomic(
   if (existing?.isSymbolicLink()) {
     throw new Error("Refusing to write Domain Pedagogy state through a symlink.");
   }
+  if (existing && !existing.isFile()) {
+    throw new Error("Refusing to write Domain Pedagogy state: target path is not a regular file.");
+  }
 
   const payload = JSON.stringify(validated, null, 2) + "\n";
   const temporary = path.join(dataDirectory, `.pedagogy-state-${randomUUID()}.tmp`);

@@ -298,10 +298,14 @@ export class SyllabusTreeController {
     };
   }
 
-  dispose(): void {
+  reset(): void {
     this.slots.clear();
     this.expandedIds.clear();
     this.knownParents.clear();
     this.selectedId = null;
+  }
+
+  dispose(): void {
+    this.reset();
   }
 }

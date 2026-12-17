@@ -393,6 +393,43 @@ test("backend supports Folder Context CRUD, session binding, precedence, syllabu
     assert.ok(child);
     assert.equal(child.parentId, undefined);
 
+    // No-op cycle-syllabus-item-status (explicit status matching current) must NOT bump revision, emit, or rewrite disk.
+    const revBeforeNoop = afterRemoveParent.revision;
+    const emittedBeforeNoop = host.emitted.length;
+    const diskBeforeNoop = fs.readFileSync(path.join(dataDir, STATE_FILENAME), "utf8");
+    const afterNoopCycle = host.call<PluginStateSnapshot>("cycle-syllabus-item-status", {
+      folderId: "financial-risk",
+      itemId: "topic-duration",
+      status: "active",
+    });
+    assert.equal(afterNoopCycle.revision, revBeforeNoop);
+    assert.equal(host.emitted.length, emittedBeforeNoop);
+    assert.equal(fs.readFileSync(path.join(dataDir, STATE_FILENAME), "utf8"), diskBeforeNoop);
+
+    // upsert-folder omitting syllabusChecklist on an existing folder preserves its current syllabusChecklist atomically!
+    const afterEditOmittingSyllabus = host.call<PluginStateSnapshot>("upsert-folder", {
+      folder: {
+        folderId: "financial-risk",
+        name: "Financial Risk Management (Updated)",
+        pedagogy: {
+          primaryProfile: "model-conditional",
+          secondaryProfile: "applied-quant",
+          targetDepth: "L4",
+          familiarityHint: "working",
+        },
+        instructions: "Updated instructions without clobbering syllabus.",
+        attachedPaths: ["/courses/risk/syllabus.md"],
+      },
+    });
+    assert.equal(
+      afterEditOmittingSyllabus.folders["financial-risk"]!.name,
+      "Financial Risk Management (Updated)",
+    );
+    assert.deepEqual(
+      afterEditOmittingSyllabus.folders["financial-risk"]!.syllabusChecklist.map((i) => i.id),
+      ["topic-duration"],
+    );
+
     // Strict RPC validation rejects malformed paths, unknown folder IDs, and oversized arrays.
     assert.throws(
       () => host.call("bind-session-folder", { sessionId: "chat_frm", folderId: "unknown-folder" }),
@@ -454,7 +491,11 @@ test("backend feature-detects optional future host folder APIs on ctx.learning w
         getSourceOrganization() {
           return {
             version: 1,
-            folders: [{ id: "folder-quant", name: "Quantitative Finance", parentId: null }],
+            folders: [
+              { id: "folder-quant", name: "Quantitative Finance", parentId: null },
+              { id: "bad-ctrl", name: "Evil\x1b[31mFolder\n", parentId: null },
+              { id: "long-name", name: "X".repeat(200), parentId: null },
+            ],
             placements: {
               chat_in_sidebar: { folderId: "folder-quant" },
             },
@@ -468,6 +509,7 @@ test("backend feature-detects optional future host folder APIs on ctx.learning w
     assert.equal(state.hostFolderApiSupported, true);
     assert.deepEqual(state.hostFolders, [
       { id: "folder-quant", name: "Quantitative Finance", parentId: null },
+      { id: "long-name", name: "X".repeat(120), parentId: null },
     ]);
 
     host.call("upsert-folder", {

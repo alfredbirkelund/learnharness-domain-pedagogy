@@ -8,6 +8,7 @@ import type {
   PluginActionPlacement,
   PluginFrontendContext,
   PluginRegisteredSidePanel,
+  PluginSelectProps,
   PluginSurfaceTarget,
   PluginTopBarItem,
   PluginTreeProps,
@@ -15,6 +16,7 @@ import type {
   PluginUiContent,
 } from "learnharness-plugin-api";
 import { activate as activateBackend } from "../src/backend.ts";
+import type { PluginStateSnapshot, SessionPedagogySnapshot } from "../src/contract.ts";
 import { activate as activateFrontend } from "../src/main.ts";
 
 class MockElement {
@@ -71,6 +73,347 @@ class MockDocument {
   createElement(tag: string) {
     return new MockElement(tag, this);
   }
+}
+
+/** Validate PluginSelectProps against the exact v0.9.2 LearnHarness `validateSelect` rules
+ * (`components/plugin-ui-controls.tsx:50-58`), used for both `mountSelect` and `mountSegmentedControl`. */
+function validateMockSelect(props: PluginSelectProps): void {
+  if (typeof props.label !== "string" || !props.label.trim()) {
+    throw new TypeError("Widget labels must be nonblank strings.");
+  }
+  if (props.disabled !== undefined && typeof props.disabled !== "boolean") {
+    throw new TypeError("disabled must be a boolean.");
+  }
+  if (typeof props.onChange !== "function") {
+    throw new TypeError("onChange must be a function.");
+  }
+  if (typeof props.value !== "string") {
+    throw new TypeError("value must be a string.");
+  }
+  if (!Array.isArray(props.options)) {
+    throw new TypeError("options must be an array.");
+  }
+  const seen = new Set<string>();
+  for (const option of props.options) {
+    if (typeof option.value !== "string") {
+      throw new TypeError("Option value must be a string.");
+    }
+    if (typeof option.label !== "string" || !option.label.trim()) {
+      throw new TypeError("Widget labels must be nonblank strings.");
+    }
+    if (option.disabled !== undefined && typeof option.disabled !== "boolean") {
+      throw new TypeError("Option disabled must be a boolean.");
+    }
+    if (seen.has(option.value)) {
+      throw new TypeError("Option values must be unique.");
+    }
+    seen.add(option.value);
+  }
+  if (!seen.has(props.value)) {
+    throw new TypeError("value must identify an option.");
+  }
+}
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (err: unknown) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeMockSessionView(
+  sessionId: string,
+  target: PluginSurfaceTarget,
+  messages: unknown[] = [],
+  title = "Duration & Convexity",
+) {
+  return {
+    sessionId,
+    kind: "teaching",
+    title,
+    messages,
+    transcript: [],
+    status: "ready",
+    reconciliation: "ready",
+    busy: false,
+    compacting: false,
+    phase: "teach",
+    contextTokens: 1200,
+    queuedSteers: [],
+    composer: { text: "" },
+    input: { type: "text", surfaceTarget: target },
+  } as never;
+}
+
+interface WidgetSnapshot {
+  kind: string;
+  props: Record<string, unknown>;
+  container: MockElement;
+  disposed: boolean;
+  updateCount: number;
+  treeMounts?: Map<string, { fn: PluginUiContent; host: MockElement; cleanup?: () => void }>;
+}
+
+function createFrontendHarness(options: {
+  dataDir: string;
+  learning?: Record<string, unknown>;
+  callInterceptor?: (
+    op: string,
+    input: unknown,
+    invoke: () => unknown,
+  ) => unknown | Promise<unknown>;
+} ) {
+  const backendAbort = new AbortController();
+  const backendHandlers = new Map<string, (input: unknown) => unknown>();
+  const notificationListeners = new Set<(ev: { pluginId: string; topic: string; data?: unknown }) => void>();
+  const appEventListeners = new Set<(ev: Record<string, unknown>) => void>();
+  const registeredInstructions = new Set<{ agents: string[]; text: string }>();
+
+  const disposeBackend = activateBackend({
+    dataDirectory: options.dataDir,
+    signal: backendAbort.signal,
+    handle(name, fn) {
+      backendHandlers.set(name, fn);
+      return () => backendHandlers.delete(name);
+    },
+    registerInstructions(contrib) {
+      registeredInstructions.add(contrib);
+      return () => registeredInstructions.delete(contrib);
+    },
+    events: {
+      on: () => () => {},
+      emit(topic, data) {
+        for (const listener of [...notificationListeners]) {
+          listener({ pluginId: "learnharness-domain-pedagogy", topic, data });
+        }
+      },
+    },
+    learning: options.learning as never,
+  });
+
+  const frontendAbort = new AbortController();
+  const cleanups: (() => void)[] = [];
+  let settingsMount: ((container: HTMLElement, signal: AbortSignal) => void | (() => void)) | undefined;
+  let sidePanelDef: PluginRegisteredSidePanel | undefined;
+  const openedPanels: (PluginSurfaceTarget | undefined)[] = [];
+  let actionDef: PluginAction | undefined;
+  let topBarDef: PluginTopBarItem | undefined;
+  const placements: PluginActionPlacement[] = [];
+  const widgetSnapshots: WidgetSnapshot[] = [];
+
+  const mountTreeContent = (
+    record: WidgetSnapshot,
+    tree: PluginTreeProps,
+    signal: AbortSignal,
+  ) => {
+    validateMockTree(tree);
+    if (!record.treeMounts) record.treeMounts = new Map();
+    const seenSlots = new Set<string>();
+    const mountSlot = (slotKey: string, value: string | PluginUiContent) => {
+      if (typeof value !== "function") return;
+      seenSlots.add(slotKey);
+      const prev = record.treeMounts!.get(slotKey);
+      if (prev && prev.fn === value) return;
+      prev?.cleanup?.();
+      const host = record.container.ownerDocument.createElement("div");
+      record.container.append(host);
+      const maybeCleanup = value(host as unknown as HTMLElement, signal);
+      record.treeMounts!.set(slotKey, {
+        fn: value,
+        host,
+        cleanup: typeof maybeCleanup === "function" ? maybeCleanup : undefined,
+      });
+    };
+    const walk = (rows: readonly PluginTreeRow[]) => {
+      for (const row of rows) {
+        mountSlot(`${row.key}:content`, row.content);
+        for (const [colKey, cell] of Object.entries(row.cells ?? {})) {
+          mountSlot(`${row.key}:cell:${colKey}`, cell);
+        }
+        if (row.children && (!row.disclosure || row.disclosure.expanded)) {
+          walk(row.children);
+        }
+      }
+    };
+    walk(tree.rows);
+    for (const [slotKey, entry] of [...record.treeMounts.entries()]) {
+      if (!seenSlots.has(slotKey)) {
+        entry.cleanup?.();
+        entry.host.remove();
+        record.treeMounts.delete(slotKey);
+      }
+    }
+  };
+
+  const makeWidget = (
+    kind: string,
+    container: MockElement,
+    initial: Record<string, unknown>,
+    signal: AbortSignal,
+  ) => {
+    if (kind === "select" || kind === "segmented") {
+      validateMockSelect(initial as unknown as PluginSelectProps);
+    }
+    const record: WidgetSnapshot = {
+      kind,
+      props: { ...initial },
+      container,
+      disposed: false,
+      updateCount: 0,
+    };
+    widgetSnapshots.push(record);
+    if (kind === "tree") {
+      mountTreeContent(record, initial as unknown as PluginTreeProps, signal);
+    }
+    return {
+      update(patch: Record<string, unknown>) {
+        if (record.disposed) return;
+        const nextProps = { ...record.props, ...patch };
+        if (kind === "select" || kind === "segmented") {
+          validateMockSelect(nextProps as unknown as PluginSelectProps);
+        }
+        record.props = nextProps;
+        record.updateCount += 1;
+        if (kind === "tree") {
+          mountTreeContent(record, record.props as unknown as PluginTreeProps, signal);
+        }
+      },
+      focus() {},
+      dispose() {
+        record.disposed = true;
+        if (record.treeMounts) {
+          for (const entry of record.treeMounts.values()) entry.cleanup?.();
+          record.treeMounts.clear();
+        }
+      },
+    };
+  };
+
+  const frontendCtx = {
+    signal: frontendAbort.signal,
+    cleanup: (fn: () => void) => cleanups.push(fn),
+    registerSettings(mount: typeof settingsMount) {
+      settingsMount = mount;
+      return () => {
+        settingsMount = undefined;
+      };
+    },
+    registerSidePanel(panel: PluginRegisteredSidePanel) {
+      sidePanelDef = panel;
+      return {
+        open(target?: PluginSurfaceTarget) {
+          openedPanels.push(target);
+          return { dispose() {} };
+        },
+        dispose() {
+          sidePanelDef = undefined;
+        },
+      };
+    },
+    registerAction(action: PluginAction) {
+      actionDef = action;
+      return () => {
+        actionDef = undefined;
+      };
+    },
+    placeAction(placement: PluginActionPlacement) {
+      placements.push(placement);
+      return () => {};
+    },
+    registerTopBarItem(item: PluginTopBarItem) {
+      topBarDef = item;
+      return () => {
+        topBarDef = undefined;
+      };
+    },
+    async call(op: string, input?: unknown) {
+      const invoke = () => {
+        const fn = backendHandlers.get(op);
+        assert.ok(fn, `Missing backend op: ${op}`);
+        return fn(input);
+      };
+      if (options.callInterceptor) {
+        return options.callInterceptor(op, input, invoke);
+      }
+      return invoke();
+    },
+    onNotification(listener: (ev: { pluginId: string; topic: string; data?: unknown }) => void) {
+      notificationListeners.add(listener);
+      return () => notificationListeners.delete(listener);
+    },
+    onAppEvent(listener: (ev: Record<string, unknown>) => void) {
+      appEventListeners.add(listener);
+      return () => appEventListeners.delete(listener);
+    },
+    onResync: () => () => {},
+    app: {
+      pathname: () => "/chat/chat_econ_1",
+      openSession() {},
+      openHome() {},
+      openView() {},
+      openSettings() {},
+    },
+    ui: {
+      mountBadge: (c: MockElement, p: Record<string, unknown>, o: { signal: AbortSignal }) =>
+        makeWidget("badge", c, p, o.signal),
+      mountButton: (c: MockElement, p: Record<string, unknown>, o: { signal: AbortSignal }) =>
+        makeWidget("button", c, p, o.signal),
+      mountSettingsRows: (c: MockElement, p: Record<string, unknown>, o: { signal: AbortSignal }) =>
+        makeWidget("settingsRows", c, p, o.signal),
+      mountSegmentedControl: (c: MockElement, p: Record<string, unknown>, o: { signal: AbortSignal }) =>
+        makeWidget("segmented", c, p, o.signal),
+      mountSelect: (c: MockElement, p: Record<string, unknown>, o: { signal: AbortSignal }) =>
+        makeWidget("select", c, p, o.signal),
+      mountInput: (c: MockElement, p: Record<string, unknown>, o: { signal: AbortSignal }) =>
+        makeWidget("input", c, p, o.signal),
+      mountTextarea: (c: MockElement, p: Record<string, unknown>, o: { signal: AbortSignal }) =>
+        makeWidget("textarea", c, p, o.signal),
+      mountDisclosure: (c: MockElement, p: Record<string, unknown>, o: { signal: AbortSignal }) =>
+        makeWidget("disclosure", c, p, o.signal),
+      mountMarkdown: (c: MockElement, p: Record<string, unknown>, o: { signal: AbortSignal }) =>
+        makeWidget("markdown", c, p, o.signal),
+      mountTree: (c: MockElement, p: Record<string, unknown>, o: { signal: AbortSignal }) =>
+        makeWidget("tree", c, p, o.signal),
+    },
+  } as unknown as PluginFrontendContext;
+
+  return {
+    frontendCtx,
+    widgetSnapshots,
+    registeredInstructions,
+    openedPanels,
+    placements,
+    backendCall<T = unknown>(op: string, input?: unknown): T {
+      const fn = backendHandlers.get(op);
+      assert.ok(fn, `Missing backend op: ${op}`);
+      return fn(input) as T;
+    },
+    fireAppEvent(event: Record<string, unknown>) {
+      for (const listener of [...appEventListeners]) listener(event);
+    },
+    get settingsMount() {
+      return settingsMount;
+    },
+    get sidePanelDef() {
+      return sidePanelDef;
+    },
+    get actionDef() {
+      return actionDef;
+    },
+    get topBarDef() {
+      return topBarDef;
+    },
+    disposeBackend,
+  };
 }
 
 /** Validate PluginTreeProps against the exact v0.9.2 LearnHarness `validatePluginTree` rules. */
@@ -221,6 +564,9 @@ test("frontend mounts settings folder manager, side panel folder binding + mount
       initial: Record<string, unknown>,
       signal: AbortSignal,
     ) => {
+      if (kind === "select" || kind === "segmented") {
+        validateMockSelect(initial as unknown as PluginSelectProps);
+      }
       const record: (typeof widgetSnapshots)[number] = {
         kind,
         props: { ...initial },
@@ -234,7 +580,11 @@ test("frontend mounts settings folder manager, side panel folder binding + mount
       return {
         update(patch: Record<string, unknown>) {
           if (record.disposed) return;
-          record.props = { ...record.props, ...patch };
+          const nextProps = { ...record.props, ...patch };
+          if (kind === "select" || kind === "segmented") {
+            validateMockSelect(nextProps as unknown as PluginSelectProps);
+          }
+          record.props = nextProps;
           if (kind === "tree") {
             mountTreeContent(record, record.props as unknown as PluginTreeProps, signal);
           }
@@ -606,6 +956,721 @@ test("frontend mounts settings folder manager, side panel folder binding + mount
   } finally {
     if (prevLh === undefined) delete (globalThis as { lh?: unknown }).lh;
     else (globalThis as { lh?: unknown }).lh = prevLh;
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("BLOCKING #1 regression: strict validateSelect rejects invalid values and folderSelect survives cold-start restore and post-delete async gap", async () => {
+  // Confirm our mock validateMockSelect enforces LearnHarness v0.9.2 TypeError semantics.
+  assert.throws(
+    () =>
+      validateMockSelect({
+        label: "Folder / Course context",
+        value: "deleted-folder",
+        options: [{ value: "", label: "None (Session Only)" }],
+        onChange() {},
+      }),
+    (err: unknown) => err instanceof TypeError && err.message === "value must identify an option.",
+  );
+
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lh-dp-select-"));
+  const dataDir = path.join(tempRoot, "data");
+  try {
+    let delayInitialGetState = true;
+    const initialGetStateGate = deferred<PluginStateSnapshot>();
+    let delayPostDeleteSession = false;
+    const postDeleteSessionGates: Deferred<SessionPedagogySnapshot>[] = [];
+
+    const harness = createFrontendHarness({
+      dataDir,
+      callInterceptor(op, _input, invoke) {
+        if (op === "get-state" && delayInitialGetState) {
+          delayInitialGetState = false;
+          const result = invoke() as PluginStateSnapshot;
+          // Return deferred promise so side panel mounts BEFORE state.folders is hydrated!
+          void result;
+          return initialGetStateGate.promise;
+        }
+        if (op === "get-session-state" && delayPostDeleteSession) {
+          const gate = deferred<SessionPedagogySnapshot>();
+          postDeleteSessionGates.push(gate);
+          return gate.promise;
+        }
+        return invoke();
+      },
+    });
+
+    // Seed backend with a folder bound to chat_cold BEFORE frontend hydrates state.
+    harness.backendCall("upsert-folder", {
+      folder: {
+        folderId: "frm-cold",
+        name: "Financial Risk",
+        pedagogy: {
+          primaryProfile: "model-conditional",
+          targetDepth: "L4",
+          familiarityHint: "working",
+        },
+        instructions: "Cold start test.",
+        attachedPaths: [],
+        syllabusChecklist: [],
+      },
+    });
+    harness.backendCall("bind-session-folder", {
+      sessionId: "chat_cold",
+      folderId: "frm-cold",
+    });
+
+    // Start activation — get-state is still pending, so frontend state.folders is {} (revision 0)!
+    const activatePromise = activateFrontend(harness.frontendCtx);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(harness.sidePanelDef, "Side panel should register synchronously before get-state completes");
+
+    // Mount side panel on cold start while state.folders is still empty.
+    const doc = new MockDocument();
+    const target = {} as PluginSurfaceTarget;
+    const panelContainer = doc.createElement("div");
+    const panelSignal = new AbortController();
+    const cleanupPanel = harness.sidePanelDef.mount(panelContainer as unknown as HTMLElement, {
+      surface: "session",
+      sessionId: "chat_cold",
+      kind: "teaching",
+      surfaceTarget: target,
+      signal: panelSignal.signal,
+      view: makeMockSessionView("chat_cold", target),
+    });
+
+    // get-session-state resolves immediately with folderId="frm-cold" while state.folders is STILL {}!
+    await new Promise((r) => setTimeout(r, 15));
+    const folderSelect = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "select" && w.props.label === "Folder / Course context",
+    )!;
+    assert.equal(folderSelect.props.value, "frm-cold", "Cold-start folderSelect must include and display bound folder without throwing");
+    assert.ok(
+      (folderSelect.props.options as { value: string }[]).some((o) => o.value === "frm-cold"),
+    );
+
+    // Finish cold-start hydration.
+    initialGetStateGate.resolve(harness.backendCall<PluginStateSnapshot>("get-state"));
+    const disposeFrontend = await activatePromise;
+
+    // Now test the post-delete async gap: delete frm-cold while Side Panel's reloadSession RPC is delayed,
+    // and force a Side Panel render() during that async gap!
+    delayPostDeleteSession = true;
+    const settingsContainer = doc.createElement("div");
+    const settingsSignal = new AbortController();
+    const cleanupSettings = harness.settingsMount!(settingsContainer as unknown as HTMLElement, settingsSignal.signal);
+    const deleteBtn = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "button" && w.props.label === "Delete",
+    )!;
+    await (deleteBtn.props.onClick as () => Promise<void>)();
+
+    // At this exact moment, state.folders is {}, but Side Panel's get-session-state hasn't resolved yet
+    // so sessionData.folderId is STILL "frm-cold"! Trigger a Side Panel render() via primarySelect!
+    assert.ok(postDeleteSessionGates.length > 0, "Side panel reload should be in flight after delete-folder");
+    const primarySelect = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "select" && w.props.label === "Domain profile",
+    )!;
+    // Triggers render() synchronously (saving=true) during the gap — MUST NOT throw TypeError!
+    const patchPromise = (primarySelect.props.onChange as (v: string) => Promise<void>)("mechanistic");
+    assert.equal(folderSelect.props.value, "", "Deleted folder value must coerce cleanly to empty string during async gap");
+    await patchPromise;
+
+    // Resolve delayed get-session-state cleanly.
+    delayPostDeleteSession = false;
+    const latestSnap = harness.backendCall<SessionPedagogySnapshot>("get-session-state", {
+      sessionId: "chat_cold",
+    });
+    for (const gate of postDeleteSessionGates) gate.resolve(latestSnap);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(folderSelect.props.value, "");
+
+    if (typeof cleanupSettings === "function") cleanupSettings();
+    if (typeof cleanupPanel === "function") cleanupPanel();
+    disposeFrontend();
+    harness.disposeBackend();
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("BLOCKING #2 regression: Side Panel ignores stale get-session-state revisions and guards all concurrent mutations + quickPathBrowseBtn", async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lh-dp-race-"));
+  const dataDir = path.join(tempRoot, "data");
+  const prevLh = (globalThis as { lh?: unknown }).lh;
+  const pickerGate = deferred<string | null>();
+  (globalThis as { lh?: unknown }).lh = {
+    chooseAttachmentFolder: () => pickerGate.promise,
+  };
+
+  try {
+    const staleSessionGate = deferred<SessionPedagogySnapshot>();
+    let holdFirstSessionGet = true;
+    let holdSetSessionConfig = false;
+    const setSessionGate = deferred<SessionPedagogySnapshot>();
+    const mutationOpsCalled: string[] = [];
+
+    const harness = createFrontendHarness({
+      dataDir,
+      callInterceptor(op, _input, invoke) {
+        if (
+          op === "bind-session-folder" ||
+          op === "set-session-config" ||
+          op === "clear-session-config" ||
+          op === "add-folder-path" ||
+          op === "remove-folder-path" ||
+          op === "upsert-syllabus-item" ||
+          op === "cycle-syllabus-item-status" ||
+          op === "remove-syllabus-item"
+        ) {
+          mutationOpsCalled.push(op);
+        }
+        if (op === "get-session-state" && holdFirstSessionGet) {
+          holdFirstSessionGet = false;
+          // Capture stale revision snapshot now, deliver it later AFTER a newer mutation!
+          const staleSnap = invoke() as SessionPedagogySnapshot;
+          return staleSessionGate.promise.then(() => staleSnap);
+        }
+        if (op === "set-session-config" && holdSetSessionConfig) {
+          holdSetSessionConfig = false;
+          const result = invoke() as SessionPedagogySnapshot;
+          return setSessionGate.promise.then(() => result);
+        }
+        return invoke();
+      },
+    });
+
+    harness.backendCall("upsert-folder", {
+      folder: {
+        folderId: "frm",
+        name: "Risk",
+        pedagogy: { primaryProfile: "axiomatic", targetDepth: "L4", familiarityHint: "auto" },
+        instructions: "",
+        attachedPaths: ["/courses/risk/syllabus.md"],
+        syllabusChecklist: [
+          { id: "t1", title: "Topic 1", attachedPaths: [], status: "queued" },
+        ],
+      },
+    });
+    harness.backendCall("bind-session-folder", { sessionId: "chat_race", folderId: "frm" });
+
+    const disposeFrontend = await activateFrontend(harness.frontendCtx);
+    const doc = new MockDocument();
+    const target = {} as PluginSurfaceTarget;
+    const panelContainer = doc.createElement("div");
+    const panelSignal = new AbortController();
+    const cleanupPanel = harness.sidePanelDef!.mount(panelContainer as unknown as HTMLElement, {
+      surface: "session",
+      sessionId: "chat_race",
+      kind: "teaching",
+      surfaceTarget: target,
+      signal: panelSignal.signal,
+      view: makeMockSessionView("chat_race", target),
+    });
+
+    // Initial get-session-state (rev 2, primaryProfile="axiomatic") is now in flight.
+    // Perform a fast mutation to model-conditional (rev 3)!
+    const primarySelect = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "select" && w.props.label === "Domain profile",
+    )!;
+    await (primarySelect.props.onChange as (v: string) => Promise<void>)("model-conditional");
+    assert.equal(primarySelect.props.value, "model-conditional");
+
+    // Now resolve the OLDER in-flight get-session-state (rev 2, axiomatic) — MUST BE IGNORED!
+    staleSessionGate.resolve({} as SessionPedagogySnapshot);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(
+      primarySelect.props.value,
+      "model-conditional",
+      "Stale get-session-state revision must never revert newer Side Panel state",
+    );
+
+    // Now test concurrent saving guards: start a slow set-session-config, AND start quickPathBrowseBtn!
+    mutationOpsCalled.length = 0;
+    const browseBtn = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "button" && w.props.label === "Browse",
+    )!;
+    const browsePromise = (browseBtn.props.onClick as () => Promise<void>)();
+
+    holdSetSessionConfig = true;
+    const slowSave = (primarySelect.props.onChange as (v: string) => Promise<void>)("applied-quant");
+    assert.deepEqual(mutationOpsCalled, ["set-session-config"]);
+
+    // While saving === true, fire EVERY other mutating handler + resolve desktopPicker!
+    const folderSelect = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "select" && w.props.label === "Folder / Course context",
+    )!;
+    const clearOverrideBtn = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "button" && w.props.label === "Reset to folder default",
+    )!;
+    const quickPathInput = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "input" && w.props.label === "Attach material path",
+    )!;
+    const quickAddBtn = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "button" && w.props.label === "Add",
+    )!;
+    const topicTitleInput = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "input" && w.props.label === "New syllabus topic title",
+    )!;
+    const addTopicBtn = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "button" && w.props.label === "Add topic",
+    )!;
+    const removePathBtn = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "button" && w.props.label === "Remove",
+    )!;
+    const treeWidget = harness.widgetSnapshots.find((w) => !w.disposed && w.kind === "tree")!;
+
+    (quickPathInput.props.onChange as (v: string) => void)("/courses/risk/concurrent.md");
+    (topicTitleInput.props.onChange as (v: string) => void)("Concurrent Topic");
+
+    await (folderSelect.props.onChange as (v: string) => Promise<void>)("");
+    await (clearOverrideBtn.props.onClick as () => Promise<void>)();
+    await (quickAddBtn.props.onClick as () => Promise<void>)();
+    await (addTopicBtn.props.onClick as () => Promise<void>)();
+    await (removePathBtn.props.onClick as () => Promise<void>)();
+    await (treeWidget.props as unknown as PluginTreeProps).rows[0]!.selection!.onChange(true);
+
+    // Resolve desktopPicker while saving === true -> must bail out without calling add-folder-path!
+    pickerGate.resolve("/courses/risk/from-picker-while-saving");
+    await browsePromise;
+
+    assert.deepEqual(
+      mutationOpsCalled,
+      ["set-session-config"],
+      "Zero concurrent mutations may execute while saving is active",
+    );
+
+    // Complete the slow save -> state settles cleanly to applied-quant.
+    setSessionGate.resolve({} as SessionPedagogySnapshot);
+    await slowSave;
+    assert.equal(primarySelect.props.value, "applied-quant");
+
+    if (typeof cleanupPanel === "function") cleanupPanel();
+    disposeFrontend();
+    harness.disposeBackend();
+  } finally {
+    if (prevLh === undefined) delete (globalThis as { lh?: unknown }).lh;
+    else (globalThis as { lh?: unknown }).lh = prevLh;
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("BLOCKING #3 regression: top-bar pill reflects edited/deleted host-bound folder live and discards stale out-of-order RPCs", async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lh-dp-pill-"));
+  const dataDir = path.join(tempRoot, "data");
+  try {
+    let pillRpcCallCount = 0;
+    const delayedRpc1 = deferred<SessionPedagogySnapshot>();
+    let interceptOutOfOrder = false;
+
+    const harness = createFrontendHarness({
+      dataDir,
+      learning: {
+        getSourceOrganization() {
+          return {
+            version: 1,
+            folders: [{ id: "host-quant", name: "Quantitative Finance", parentId: null }],
+            placements: {
+              chat_host_pill: { folderId: "host-quant" },
+            },
+          };
+        },
+        getSession() {
+          return { id: "chat_host_pill", messages: [] };
+        },
+      },
+      callInterceptor(op, _input, invoke) {
+        if (op === "get-session-state" && interceptOutOfOrder) {
+          pillRpcCallCount += 1;
+          const base = invoke() as SessionPedagogySnapshot;
+          if (pillRpcCallCount === 1) {
+            return delayedRpc1.promise.then(() => ({
+              ...base,
+              inferredFromProbe: { primaryProfile: "mechanistic" as const },
+            }));
+          }
+          return {
+            ...base,
+            inferredFromProbe: { primaryProfile: "applied-quant" as const },
+          };
+        }
+        return invoke();
+      },
+    });
+
+    harness.backendCall("upsert-folder", {
+      folder: {
+        folderId: "host-quant",
+        name: "Quantitative Finance",
+        pedagogy: {
+          primaryProfile: "applied-quant",
+          targetDepth: "L4",
+          familiarityHint: "working",
+        },
+        instructions: "",
+        attachedPaths: [],
+        syllabusChecklist: [],
+      },
+    });
+
+    const disposeFrontend = await activateFrontend(harness.frontendCtx);
+    const doc = new MockDocument();
+    const topSlot = doc.createElement("div");
+    const target = {} as PluginSurfaceTarget;
+    const topSignal = new AbortController();
+    const cleanupTop = harness.topBarDef!.mount(topSlot as unknown as HTMLElement, {
+      signal: topSignal.signal,
+      surfaceTarget: target,
+      readContext: () => ({
+        placement: "top-bar",
+        surface: "session",
+        sessionId: "chat_host_pill",
+        kind: "teaching",
+        surfaceTarget: target,
+        view: makeMockSessionView("chat_host_pill", target),
+      }),
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    const pillBtn = topSlot.children[0]!;
+    assert.match(pillBtn.findText(), /Quantitat… · Quant·L4/);
+
+    // Edit host-bound folder in backend (emits state-changed; pill does NOT re-call get-session-state).
+    harness.backendCall("upsert-folder", {
+      folder: {
+        folderId: "host-quant",
+        name: "Derivatives",
+        pedagogy: {
+          primaryProfile: "model-conditional",
+          targetDepth: "L5",
+          familiarityHint: "exam-polish",
+        },
+        instructions: "Updated",
+        attachedPaths: [],
+      },
+    });
+    assert.match(
+      pillBtn.findText(),
+      /Derivativ… · Econ·L5/,
+      "Editing a host-bound folder must immediately update the top-bar pill via live state.folders",
+    );
+
+    // Delete host-bound folder -> pill must immediately revert to workspace default!
+    harness.backendCall("delete-folder", { folderId: "host-quant" });
+    assert.match(
+      pillBtn.findText(),
+      /Axiomatic · L4/,
+      "Deleting a host-bound folder must immediately revert the top-bar pill without stale cache",
+    );
+
+    // Out-of-order get-session-state race on pill: set session to auto, fire two turn-settled events!
+    harness.backendCall("set-session-config", {
+      sessionId: "chat_host_pill",
+      config: { primaryProfile: "auto", targetDepth: "L4", familiarityHint: "auto" },
+    });
+    interceptOutOfOrder = true;
+    harness.fireAppEvent({ type: "turn-settled", chatId: "chat_host_pill" }); // RPC #1 (delayed: mechanistic)
+    harness.fireAppEvent({ type: "turn-settled", chatId: "chat_host_pill" }); // RPC #2 (fast: applied-quant)
+    await new Promise((r) => setTimeout(r, 15));
+    assert.match(pillBtn.findText(), /Auto→Applied Quant · L4/);
+
+    // Now resolve stale RPC #1 -> pillReqSeq MUST discard it!
+    delayedRpc1.resolve({} as SessionPedagogySnapshot);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.match(
+      pillBtn.findText(),
+      /Auto→Applied Quant · L4/,
+      "Out-of-order stale get-session-state response must be discarded by pillReqSeq",
+    );
+
+    if (typeof cleanupTop === "function") cleanupTop();
+    disposeFrontend();
+    harness.disposeBackend();
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("BLOCKING #4 regression: Settings editor typing does not thrash path buttons/widgets, save preserves concurrent Side Panel syllabus edits, and pickFolderBtn binds lh + checks activeDraft", async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lh-dp-settings-"));
+  const dataDir = path.join(tempRoot, "data");
+  const prevLh = (globalThis as { lh?: unknown }).lh;
+  let pickerThis: unknown = null;
+  const pendingPick = deferred<string | null>();
+  const mockLh = {
+    chooseAttachmentFolder(this: unknown) {
+      pickerThis = this;
+      return pendingPick.promise;
+    },
+  };
+  (globalThis as { lh?: unknown }).lh = mockLh;
+
+  try {
+    const harness = createFrontendHarness({ dataDir });
+    harness.backendCall("upsert-folder", {
+      folder: {
+        folderId: "frm-edit",
+        name: "Financial Risk",
+        pedagogy: {
+          primaryProfile: "model-conditional",
+          targetDepth: "L4",
+          familiarityHint: "working",
+        },
+        instructions: "Initial instructions.",
+        attachedPaths: ["/courses/risk/syllabus.md", "/courses/risk/lectures"],
+        syllabusChecklist: [
+          { id: "dur", title: "Duration", attachedPaths: [], status: "queued" },
+        ],
+      },
+    });
+
+    const disposeFrontend = await activateFrontend(harness.frontendCtx);
+    const doc = new MockDocument();
+    const settingsContainer = doc.createElement("div");
+    const settingsSignal = new AbortController();
+    const cleanupSettings = harness.settingsMount!(
+      settingsContainer as unknown as HTMLElement,
+      settingsSignal.signal,
+    );
+
+    // Open Edit for frm-edit.
+    const editBtn = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "button" && w.props.label === "Edit",
+    )!;
+    (editBtn.props.onClick as () => void)();
+
+    const pathRemoveButtonsBefore = harness.widgetSnapshots.filter(
+      (w) => !w.disposed && w.kind === "button" && w.props.label === "Remove",
+    );
+    assert.equal(pathRemoveButtonsBefore.length, 2, "Editor should mount 2 attached-path Remove buttons");
+
+    const folderNameInput = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "input" && w.props.label === "Folder name",
+    )!;
+    const folderInstructions = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "textarea" && w.props.label === "Custom course instructions",
+    )!;
+    const folderPrimary = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "select" && w.props.label === "Folder domain profile",
+    )!;
+    const saveFolderBtn = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "button" && w.props.label === "Save folder",
+    )!;
+    const primaryUpdatesBefore = folderPrimary.updateCount;
+    const saveUpdatesBefore = saveFolderBtn.updateCount;
+    const totalWidgetsBeforeTyping = harness.widgetSnapshots.length;
+
+    // Simulate multiple keystrokes in folderNameInput and folderInstructionsInput!
+    for (const ch of ["Financial Risk 2", "Financial Risk 20", "Financial Risk 2026"]) {
+      (folderNameInput.props.onChange as (v: string) => void)(ch);
+    }
+    for (const text of ["Check ", "Check basis ", "Check basis points carefully."]) {
+      (folderInstructions.props.onChange as (v: string) => void)(text);
+    }
+
+    // Zero attached-path buttons disposed or recreated; zero unrelated widget updates!
+    assert.equal(
+      harness.widgetSnapshots.length,
+      totalWidgetsBeforeTyping,
+      "Typing in name/instructions must NOT mount new attached-path buttons or widgets",
+    );
+    for (const btn of pathRemoveButtonsBefore) {
+      assert.equal(btn.disposed, false, "Existing attached-path Remove buttons must stay mounted while typing");
+    }
+    assert.equal(folderPrimary.updateCount, primaryUpdatesBefore, "Typing must not re-update unrelated selects");
+    assert.equal(saveFolderBtn.updateCount, saveUpdatesBefore, "Typing must not re-update unrelated buttons");
+
+    // Live preview reflects updated instructions immediately!
+    const previewMd = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "markdown" && String(w.props.text).includes("Check basis points carefully."),
+    );
+    assert.ok(previewMd, "Editor live preview must reflect typed instructions");
+
+    // While Settings editor stays open with its old snapshot, Side Panel mutates the folder's syllabusChecklist!
+    harness.backendCall("cycle-syllabus-item-status", { folderId: "frm-edit", itemId: "dur" });
+    harness.backendCall("upsert-syllabus-item", {
+      folderId: "frm-edit",
+      item: { id: "tail-risk", title: "Tail Risk & ES", attachedPaths: [], status: "queued" },
+    });
+
+    // Save edited folder in Settings — MUST omit syllabusChecklist and preserve Side Panel's edits!
+    await (saveFolderBtn.props.onClick as () => Promise<void>)();
+    const afterSave = harness.backendCall<PluginStateSnapshot>("get-state");
+    const savedFolder = afterSave.folders["frm-edit"]!;
+    assert.equal(savedFolder.name, "Financial Risk 2026");
+    assert.equal(savedFolder.instructions, "Check basis points carefully.");
+    assert.deepEqual(
+      savedFolder.syllabusChecklist.map((i) => ({ id: i.id, status: i.status })),
+      [
+        { id: "dur", status: "active" },
+        { id: "tail-risk", status: "queued" },
+      ],
+      "Saving edited folder in Settings must never overwrite concurrent Side Panel syllabus edits",
+    );
+
+    // Test pickFolderBtn: binds `this === window.lh` AND bails if draft closed/cancelled while picker is open!
+    const newFolderBtn = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "button" && w.props.label === "New folder context",
+    )!;
+    (newFolderBtn.props.onClick as () => void)();
+    const browseBtn = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "button" && w.props.label === "Browse folder…",
+    )!;
+    const cancelBtn = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "button" && w.props.label === "Cancel",
+    )!;
+
+    const pickPromise = (browseBtn.props.onClick as () => Promise<void>)();
+    assert.equal(pickerThis, mockLh, "Desktop folder picker must be invoked with `this === window.lh`");
+
+    // Cancel and open a DIFFERENT draft before picker resolves!
+    (cancelBtn.props.onClick as () => void)();
+    (newFolderBtn.props.onClick as () => void)();
+    pendingPick.resolve("/courses/risk/stale-picked-folder");
+    await pickPromise;
+
+    assert.doesNotMatch(
+      settingsContainer.findText(),
+      /stale-picked-folder/,
+      "Stale desktop folder picker result must not mutate a different/new editor draft",
+    );
+
+    if (typeof cleanupSettings === "function") cleanupSettings();
+    disposeFrontend();
+    harness.disposeBackend();
+  } finally {
+    if (prevLh === undefined) delete (globalThis as { lh?: unknown }).lh;
+    else (globalThis as { lh?: unknown }).lh = prevLh;
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("BLOCKING #5 + memoization regression: mountTree resets on folder switch (colliding week-1 slug) and unbind (0 rows), and Assumptions/Paths avoid needless remounts", async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lh-dp-tree-reset-"));
+  const dataDir = path.join(tempRoot, "data");
+  try {
+    const assumptionsMsg = [
+      {
+        id: "m1",
+        role: "assistant",
+        content: [
+          {
+            type: "text",
+            text: "### Assumptions & Regime Box\n- Frictionless market\n- Constant rate",
+          },
+        ],
+      },
+    ];
+    const harness = createFrontendHarness({
+      dataDir,
+      learning: {
+        getSession(id: string) {
+          return { id, messages: assumptionsMsg };
+        },
+      },
+    });
+
+    // Two distinct folders that BOTH have a colliding parent slug "week-1" with child topics!
+    harness.backendCall("upsert-folder", {
+      folder: {
+        folderId: "course-a",
+        name: "Course A",
+        pedagogy: { primaryProfile: "model-conditional", targetDepth: "L4", familiarityHint: "auto" },
+        instructions: "Course A rules",
+        attachedPaths: ["/courses/a/notes.md"],
+        syllabusChecklist: [
+          { id: "week-1", title: "Week 1 (Course A)", attachedPaths: [], status: "active" },
+          { id: "a-sub", title: "Subtopic A", parentId: "week-1", attachedPaths: [], status: "queued" },
+        ],
+      },
+    });
+    harness.backendCall("upsert-folder", {
+      folder: {
+        folderId: "course-b",
+        name: "Course B",
+        pedagogy: { primaryProfile: "applied-quant", targetDepth: "L4", familiarityHint: "auto" },
+        instructions: "Course B rules",
+        attachedPaths: ["/courses/b/labs.md"],
+        syllabusChecklist: [
+          { id: "week-1", title: "Week 1 (Course B)", attachedPaths: [], status: "queued" },
+          { id: "b-sub", title: "Subtopic B", parentId: "week-1", attachedPaths: [], status: "queued" },
+        ],
+      },
+    });
+    harness.backendCall("bind-session-folder", { sessionId: "chat_switch", folderId: "course-a" });
+
+    const disposeFrontend = await activateFrontend(harness.frontendCtx);
+    const doc = new MockDocument();
+    const target = {} as PluginSurfaceTarget;
+    const panelContainer = doc.createElement("div");
+    const panelSignal = new AbortController();
+    const cleanupPanel = harness.sidePanelDef!.mount(panelContainer as unknown as HTMLElement, {
+      surface: "session",
+      sessionId: "chat_switch",
+      kind: "teaching",
+      surfaceTarget: target,
+      signal: panelSignal.signal,
+      view: makeMockSessionView("chat_switch", target, assumptionsMsg),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    const treeWidget = harness.widgetSnapshots.find((w) => !w.disposed && w.kind === "tree")!;
+    const regimeMd = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "markdown" && String(w.props.text).includes("Frictionless market"),
+    )!;
+    const pathRemoveBtnA = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "button" && w.props.label === "Remove",
+    )!;
+    assert.ok(regimeMd);
+    assert.ok(pathRemoveBtnA);
+
+    // Select "week-1" and collapse its disclosure in Course A.
+    const titleBtnA = treeWidget.container.findAll((el) => el.className === "lh-dp-tree-title-btn")[0]!;
+    titleBtnA.onclick?.();
+    assert.match(panelContainer.findText(), /Selected: Week 1 \(Course A\)/);
+    (treeWidget.props as unknown as PluginTreeProps).rows[0]!.disclosure!.onChange(false);
+    assert.equal((treeWidget.props as unknown as PluginTreeProps).rows[0]!.disclosure?.expanded, false);
+    assert.doesNotMatch(treeWidget.container.findText(), /Subtopic A/);
+
+    // Cycle status of week-1 -> triggers full render() without changing paths or assumptions!
+    await (treeWidget.props as unknown as PluginTreeProps).rows[0]!.selection!.onChange(true);
+    assert.equal(regimeMd.disposed, false, "Assumptions mountMarkdown must NOT be disposed/remounted across renders");
+    assert.equal(pathRemoveBtnA.disposed, false, "Unchanged panelPathList buttons must NOT be rebuilt across renders");
+
+    // Switch directly from Course A -> Course B (both use colliding slug "week-1")!
+    const folderSelect = harness.widgetSnapshots.find(
+      (w) => !w.disposed && w.kind === "select" && w.props.label === "Folder / Course context",
+    )!;
+    await (folderSelect.props.onChange as (v: string) => Promise<void>)("course-b");
+
+    const rowsB = (treeWidget.props as unknown as PluginTreeProps).rows;
+    assert.equal(rowsB.length, 1);
+    assert.equal(rowsB[0]!.key, "week-1");
+    assert.equal(
+      rowsB[0]!.disclosure?.expanded,
+      true,
+      "Colliding week-1 slug in Course B must start expanded (no leaked collapse state from Course A)",
+    );
+    assert.match(treeWidget.container.findText(), /Week 1 \(Course B\)/);
+    assert.match(treeWidget.container.findText(), /Subtopic B/);
+    assert.doesNotMatch(
+      panelContainer.findText(),
+      /Selected: Week 1/,
+      "Colliding week-1 selectedId from Course A must not leak into Course B",
+    );
+
+    // Unbind folder completely -> mountTree MUST unmount all rows (0 slots) and clear panelPathList!
+    await (folderSelect.props.onChange as (v: string) => Promise<void>)("");
+    assert.equal((treeWidget.props as unknown as PluginTreeProps).rows.length, 0, "Unbinding must clear mountTree rows");
+    assert.equal(treeWidget.treeMounts!.size, 0, "Unbinding must leave zero mounted tree slots in hidden DOM");
+    const liveRemoveBtnsAfterUnbind = harness.widgetSnapshots.filter(
+      (w) => !w.disposed && w.kind === "button" && w.props.label === "Remove",
+    );
+    assert.equal(liveRemoveBtnsAfterUnbind.length, 0, "Unbinding must dispose all panelPathList Remove buttons");
+
+    if (typeof cleanupPanel === "function") cleanupPanel();
+    disposeFrontend();
+    harness.disposeBackend();
+  } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });

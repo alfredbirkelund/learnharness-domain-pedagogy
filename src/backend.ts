@@ -8,6 +8,7 @@ import {
   cloneConfig,
   cloneFolderContext,
   cloneStoredState,
+  cloneSyllabusItem,
   configsEqual,
   isLegacyDefaultConfig,
   isLegacyPassthrough,
@@ -336,15 +337,23 @@ export function activate(ctx: BackendContext): () => void {
     ctx.handle("upsert-folder", (input) => {
       assertActive();
       const record = requireObject(input, "Expected { folder } payload.");
-      const parsed = parseFolderContextConfig(record.folder, { defaultUpdatedAt: nowIso() });
-      const exists = Object.hasOwn(state.folders, parsed.folderId);
-      if (!exists && Object.keys(state.folders).length >= MAX_FOLDERS) {
+      const rawFolder = requireObject(record.folder, "Folder context configuration must be an object.");
+      const hasExplicitSyllabus = rawFolder.syllabusChecklist !== undefined;
+      const parsed = parseFolderContextConfig(rawFolder, { defaultUpdatedAt: nowIso() });
+      const existing = Object.hasOwn(state.folders, parsed.folderId)
+        ? state.folders[parsed.folderId]
+        : undefined;
+      if (!existing && Object.keys(state.folders).length >= MAX_FOLDERS) {
         throw new Error(`Maximum of ${MAX_FOLDERS} folder contexts reached.`);
       }
       const nextState = cloneStoredState(state);
       nextState.revision = nextRevision();
       nextState.folders[parsed.folderId] = {
         ...parsed,
+        syllabusChecklist:
+          !hasExplicitSyllabus && existing
+            ? existing.syllabusChecklist.map(cloneSyllabusItem)
+            : parsed.syllabusChecklist,
         updatedAt: nowIso(),
       };
       commit(nextState);
@@ -472,20 +481,25 @@ export function activate(ctx: BackendContext): () => void {
       if (!isValidSyllabusItemId(record.itemId)) {
         throw new Error("Expected a valid itemId.");
       }
-      const nextState = cloneStoredState(state);
-      const folder = nextState.folders[folderId]!;
-      const target = folder.syllabusChecklist.find((item) => item.id === record.itemId);
-      if (!target) {
+      const existingFolder = state.folders[folderId]!;
+      const existingTarget = existingFolder.syllabusChecklist.find((item) => item.id === record.itemId);
+      if (!existingTarget) {
         throw new Error(`Unknown syllabus itemId: ${record.itemId}`);
       }
+      let nextStatus = nextSyllabusStatus(existingTarget.status);
       if (record.status !== undefined) {
         if (!isSyllabusItemStatus(record.status)) {
           throw new Error(`Invalid syllabus status: ${String(record.status)}`);
         }
-        target.status = record.status;
-      } else {
-        target.status = nextSyllabusStatus(target.status);
+        if (record.status === existingTarget.status) {
+          return stateSnapshot();
+        }
+        nextStatus = record.status;
       }
+      const nextState = cloneStoredState(state);
+      const folder = nextState.folders[folderId]!;
+      const target = folder.syllabusChecklist.find((item) => item.id === record.itemId)!;
+      target.status = nextStatus;
       folder.updatedAt = nowIso();
       nextState.revision = nextRevision();
       commit(nextState);
