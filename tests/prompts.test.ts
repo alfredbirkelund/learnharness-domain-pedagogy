@@ -5,20 +5,23 @@ import {
   DOMAIN_PROFILES,
   FAMILIARITY_HINTS,
   TARGET_DEPTHS,
+  type FolderContextConfig,
   type SessionPedagogyConfig,
 } from "../src/contract.ts";
 import {
   assembleInstructionsForAgent,
   assemblePromptBundle,
+  collectDedupedMaterialPaths,
 } from "../src/prompts.ts";
 import {
   extractAssumptionsRegimeBoxes,
   extractProbeRecommendation,
 } from "../src/transcript.ts";
 
-test("legacy default config preserves exact unmodified LearnHarness prompt assembly", () => {
+test("legacy default config without a folder preserves exact unmodified LearnHarness prompt assembly", () => {
   const bundle = assemblePromptBundle(DEFAULT_PEDAGOGY_CONFIG);
   assert.equal(bundle.isLegacyDefault, true);
+  assert.equal(bundle.isLegacyPassthrough, true);
   assert.equal(bundle.prober, null);
   assert.equal(bundle.teacher, null);
   assert.equal(bundle.practice, null);
@@ -40,6 +43,7 @@ test("every domain profile produces distinct tailored instructions across prober
     };
     const bundle = assemblePromptBundle(config);
     assert.equal(bundle.isLegacyDefault, false);
+    assert.equal(bundle.isLegacyPassthrough, false);
     assert.ok(bundle.prober && bundle.prober.length > 100, `prober missing for ${profile}`);
     assert.ok(bundle.teacher && bundle.teacher.length > 100, `teacher missing for ${profile}`);
     assert.ok(bundle.practice && bundle.practice.length > 100, `practice missing for ${profile}`);
@@ -78,23 +82,147 @@ test("model-conditional profile explicitly enforces all 5 mandatory rules in bot
     ["teacher", teacher],
     ["practice", practice],
   ] as const) {
-    // (a) Assumptions & Regime Box before deriving any result
     assert.match(text, /Assumptions & Regime Box/i, `${label}: missing Assumptions & Regime Box`);
     assert.match(text, /model-conditional|regime-dependent|unconditional/i, `${label}: missing regime conditionality`);
-    // (b) Comparative statics checks (1st- and 2nd-order effects)
     assert.match(text, /comparative statics/i, `${label}: missing comparative statics`);
     assert.match(text, /1st-order.*2nd-order/is, `${label}: missing 1st- and 2nd-order effects`);
-    // (c) Assumption-breaking traps (duration / CAPM / Black-Scholes / Modigliani-Miller style)
     assert.match(text, /assumption-breaking traps/i, `${label}: missing assumption-breaking traps`);
     assert.match(text, /duration/i, `${label}: missing duration example`);
     assert.match(text, /CAPM/i, `${label}: missing CAPM example`);
     assert.match(text, /Black-Scholes/i, `${label}: missing Black-Scholes example`);
     assert.match(text, /Modigliani-Miller/i, `${label}: missing Modigliani-Miller example`);
-    // (d) Order-of-magnitude numerical calibration
     assert.match(text, /order-of-magnitude numerical calibration/i, `${label}: missing numerical calibration`);
-    // (e) Devil's-advocate oral-defense questioning
     assert.match(text, /devil's-advocate oral-defense/i, `${label}: missing devil's-advocate oral-defense`);
   }
+});
+
+test("folder context injects course instructions, deduped attached paths with verified LearnHarness tools, syllabus progress, and preserves all 5 model-conditional rules", () => {
+  const folder: FolderContextConfig = {
+    folderId: "financial-risk",
+    name: "Financial Risk Management",
+    pedagogy: {
+      primaryProfile: "model-conditional",
+      secondaryProfile: "applied-quant",
+      targetDepth: "L4",
+      familiarityHint: "working",
+    },
+    instructions:
+      "Follow Hull's notation for bond yields and volatility. Require numeric basis-point checks on every duration calculation.",
+    attachedPaths: [
+      "/courses/risk/syllabus.md",
+      "/courses/risk/lectures/04-duration.pdf",
+      "/courses/risk/problem-sets",
+    ],
+    syllabusChecklist: [
+      {
+        id: "t-tvm",
+        title: "Time Value of Money & Yield Curves",
+        attachedPaths: ["/courses/risk/lectures/01-yields.pdf"],
+        status: "done",
+      },
+      {
+        id: "m-fixed",
+        title: "Fixed Income Risk",
+        attachedPaths: [],
+        status: "active",
+      },
+      {
+        id: "t-duration",
+        title: "Duration & Convexity",
+        parentId: "m-fixed",
+        attachedPaths: [
+          "/courses/risk/lectures/04-duration.pdf", // duplicate with folder.attachedPaths!
+          "/courses/risk/notes/convexity-traps.md", // unique active topic path!
+        ],
+        status: "active",
+        notes: "Emphasize callable bond negative convexity and non-parallel curve twists.",
+      },
+      {
+        id: "t-var",
+        title: "VaR & Expected Shortfall",
+        attachedPaths: ["/courses/risk/lectures/07-var-es.pdf"],
+        status: "queued",
+      },
+    ],
+    updatedAt: "2026-01-15T10:00:00.000Z",
+  };
+
+  // Deduplication combines folder paths + active syllabus item paths without duplicating 04-duration.pdf
+  // and without mixing done/queued topic paths into the top attached list.
+  assert.deepEqual(collectDedupedMaterialPaths(folder), [
+    "/courses/risk/syllabus.md",
+    "/courses/risk/lectures/04-duration.pdf",
+    "/courses/risk/problem-sets",
+    "/courses/risk/notes/convexity-traps.md",
+  ]);
+
+  const bundle = assemblePromptBundle(folder.pedagogy, { folderContext: folder });
+  assert.equal(bundle.isLegacyPassthrough, false);
+
+  for (const [agent, text] of [
+    ["prober", bundle.prober!],
+    ["teacher", bundle.teacher!],
+    ["practice", bundle.practice!],
+  ] as const) {
+    // Folder header & custom course instructions
+    assert.match(text, /### Folder Context: Financial Risk Management \(`financial-risk`\)/, agent);
+    assert.match(text, /Follow Hull's notation for bond yields and volatility/, agent);
+
+    // Deduped attached materials list (04-duration.pdf appears once inside Attached Course Materials)
+    assert.match(text, /#### Attached Course Materials/, agent);
+    assert.match(text, /- `\/courses\/risk\/syllabus\.md`/, agent);
+    assert.match(text, /- `\/courses\/risk\/lectures\/04-duration\.pdf`/, agent);
+    assert.match(text, /- `\/courses\/risk\/problem-sets`/, agent);
+    assert.match(text, /- `\/courses\/risk\/notes\/convexity-traps\.md`/, agent);
+    const materialsSection = text.slice(
+      text.indexOf("#### Attached Course Materials"),
+      text.indexOf("#### Syllabus Progress"),
+    );
+    const durationOccurrences = materialsSection.match(/04-duration\.pdf/g) ?? [];
+    assert.equal(durationOccurrences.length, 1, `${agent}: duplicate path was not deduped`);
+
+    // Exact verified LearnHarness v0.9.2 conversation-agent tool names only!
+    assert.match(text, /`ls`, `find`, and `grep`/, `${agent}: missing ls/find/grep tool names`);
+    assert.match(text, /Use `read`/, `${agent}: missing read tool name`);
+    assert.match(text, /Use `pdf`/, `${agent}: missing pdf tool name`);
+    assert.doesNotMatch(text, /pdf_reader|read_pdf/, `${agent}: must not cite non-existent tool names`);
+
+    // Syllabus progress: active (with breadcrumb + notes), queued, and compact done count
+    assert.match(text, /#### Syllabus Progress/, agent);
+    assert.match(text, /Progress: 1\/4 done · 2 active · 1 queued\./, agent);
+    assert.match(text, /\*\*Fixed Income Risk > Duration & Convexity\*\*/, agent);
+    assert.match(text, /Emphasize callable bond negative convexity/, agent);
+    assert.match(text, /Upcoming \(queued\) topics:/, agent);
+    assert.match(text, /VaR & Expected Shortfall/, agent);
+    assert.match(text, /\*\*Completed \(1\):\*\* Time Value of Money & Yield Curves\./, agent);
+  }
+
+  // All 5 mandatory model-conditional rules remain intact alongside Folder Context.
+  for (const text of [bundle.teacher!, bundle.practice!]) {
+    assert.match(text, /Assumptions & Regime Box/i);
+    assert.match(text, /1st-order.*2nd-order/is);
+    assert.match(text, /assumption-breaking traps/i);
+    assert.match(text, /order-of-magnitude numerical calibration/i);
+    assert.match(text, /devil's-advocate oral-defense/i);
+  }
+
+  // Even with axiomatic/L4/auto pedagogy, a bound folder emits non-blank Folder Context instructions!
+  const axiomaticFolder: FolderContextConfig = {
+    folderId: "real-analysis",
+    name: "Real Analysis",
+    pedagogy: DEFAULT_PEDAGOGY_CONFIG,
+    instructions: "Use Rudin's metric-space definitions.",
+    attachedPaths: ["/courses/analysis/notes.md"],
+    syllabusChecklist: [],
+    updatedAt: "2026-01-15T10:00:00.000Z",
+  };
+  const axiomaticBundle = assemblePromptBundle(DEFAULT_PEDAGOGY_CONFIG, {
+    folderContext: axiomaticFolder,
+  });
+  assert.equal(axiomaticBundle.isLegacyDefault, true);
+  assert.equal(axiomaticBundle.isLegacyPassthrough, false);
+  assert.ok(axiomaticBundle.teacher && axiomaticBundle.teacher.includes("Real Analysis"));
+  assert.ok(axiomaticBundle.prober && axiomaticBundle.prober.includes("/courses/analysis/notes.md"));
 });
 
 test("blended profiles (e.g. model-conditional + applied-quant at L4) combine primary frame with secondary check primitives", () => {
@@ -249,7 +377,6 @@ test("transcript parser extracts probe_done recommendation and live Assumptions 
     rationale: "Fixed-income risk requires regime assumptions and Excel/numeric verification.",
   });
 
-  // Auto mode resolves to inferred model-conditional + applied-quant for teacher & practice!
   const bundle = assemblePromptBundle(
     { primaryProfile: "auto", targetDepth: "L4", familiarityHint: "working" },
     { inferredFromProbe: rec },

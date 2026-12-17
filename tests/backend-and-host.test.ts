@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { crc32, inflateRawSync } from "node:zlib";
 import type {
   PluginAgentKind,
@@ -15,6 +15,7 @@ import type {
 import { activate } from "../src/backend.ts";
 import {
   DEFAULT_PEDAGOGY_CONFIG,
+  MAX_FOLDER_PATHS,
   NewerSchemaVersionError,
   type PluginStateSnapshot,
   type SessionPedagogySnapshot,
@@ -27,9 +28,14 @@ const VALID_AGENTS = new Set<PluginAgentKind>(["prober", "teacher", "practice"])
 interface MockSessionRecord {
   id: string;
   messages: unknown[];
+  folderId?: string;
 }
 
-function createMockBackendHost(dataDirectory: string, sessions: Record<string, MockSessionRecord> = {}) {
+function createMockBackendHost(
+  dataDirectory: string,
+  sessions: Record<string, MockSessionRecord> = {},
+  extraLearning: Record<string, unknown> = {},
+) {
   const controller = new AbortController();
   const handlers = new Map<string, (input: unknown) => unknown>();
   const instructions = new Set<PluginInstructions>();
@@ -74,6 +80,7 @@ function createMockBackendHost(dataDirectory: string, sessions: Record<string, M
       getSession(id: string) {
         return sessions[id] ?? null;
       },
+      ...extraLearning,
     },
   } as unknown as PluginBackendContext;
 
@@ -147,6 +154,9 @@ test("backend activates cleanly with legacy passthrough, resolves per-session ov
     const initialState = host.call<PluginStateSnapshot>("get-state");
     assert.deepEqual(initialState.defaults, DEFAULT_PEDAGOGY_CONFIG);
     assert.equal(initialState.revision, 0);
+    assert.equal(initialState.version, 2);
+    assert.equal(initialState.hostFolderApiSupported, false);
+    assert.deepEqual(initialState.hostFolders, []);
 
     // Configure per-session override for chat_econ (model-conditional + applied-quant at L4).
     const econSnap = host.call<SessionPedagogySnapshot>("set-session-config", {
@@ -180,7 +190,7 @@ test("backend activates cleanly with legacy passthrough, resolves per-session ov
     assert.equal(autoSnap.assumptions.length, 1);
     assert.match(autoSnap.assumptions[0]!.markdown, /Constant volatility/);
 
-    // Synchronously switching turns between sessions updates registered instructions per chatId!
+    // Synchronously switching turns between sessions updates registered instructions per chatId.
     host.fireAppEvent({ type: "turn-started", chatId: "chat_plain" });
     assert.equal(host.instructions.size, 0, "Session without override reverts to legacy passthrough");
 
@@ -221,7 +231,7 @@ test("backend activates cleanly with legacy passthrough, resolves per-session ov
 
     // Clean teardown removes all registrations and fences RPC calls.
     dispose();
-    dispose(); // idempotent
+    dispose();
     assert.equal(host.instructions.size, 0);
     assert.equal(host.handlers.size, 0);
     assert.equal(host.listeners.size, 0);
@@ -240,7 +250,258 @@ test("backend activates cleanly with legacy passthrough, resolves per-session ov
   }
 });
 
-test("backend refuses activation when saved state has a newer schema version", () => {
+test("backend supports Folder Context CRUD, session binding, precedence, syllabus lifecycle, RPC validation, and turn-started routing", () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lh-dp-folders-"));
+  const dataDir = path.join(tempRoot, "data");
+  try {
+    const host = createMockBackendHost(dataDir);
+    const dispose = activate(host.ctx);
+
+    // Create a Folder Context via upsert-folder.
+    const afterCreate = host.call<PluginStateSnapshot>("upsert-folder", {
+      folder: {
+        folderId: "financial-risk",
+        name: "Financial Risk Management",
+        pedagogy: {
+          primaryProfile: "model-conditional",
+          secondaryProfile: "applied-quant",
+          targetDepth: "L4",
+          familiarityHint: "working",
+        },
+        instructions: "Always verify convexity signs and basis-point magnitudes.",
+        attachedPaths: ["/courses/risk/syllabus.md"],
+        syllabusChecklist: [
+          {
+            id: "mod-1",
+            title: "Interest Rate Risk",
+            attachedPaths: [],
+            status: "active",
+          },
+        ],
+      },
+    });
+    assert.ok(afterCreate.folders["financial-risk"]);
+
+    // Add & remove folder paths + syllabus items.
+    host.call("add-folder-path", {
+      folderId: "financial-risk",
+      path: "/courses/risk/lectures/04-duration.pdf",
+    });
+    host.call("upsert-syllabus-item", {
+      folderId: "financial-risk",
+      item: {
+        id: "topic-duration",
+        title: "Duration & Convexity",
+        parentId: "mod-1",
+        attachedPaths: ["/courses/risk/notes/duration-traps.md"],
+        status: "queued",
+        notes: "Include callable bond negative convexity.",
+      },
+    });
+
+    // Cycle status queued -> active -> done -> queued -> active.
+    let st = host.call<PluginStateSnapshot>("cycle-syllabus-item-status", {
+      folderId: "financial-risk",
+      itemId: "topic-duration",
+    });
+    assert.equal(
+      st.folders["financial-risk"]!.syllabusChecklist.find((i) => i.id === "topic-duration")?.status,
+      "active",
+    );
+    st = host.call<PluginStateSnapshot>("cycle-syllabus-item-status", {
+      folderId: "financial-risk",
+      itemId: "topic-duration",
+    });
+    assert.equal(
+      st.folders["financial-risk"]!.syllabusChecklist.find((i) => i.id === "topic-duration")?.status,
+      "done",
+    );
+    st = host.call<PluginStateSnapshot>("cycle-syllabus-item-status", {
+      folderId: "financial-risk",
+      itemId: "topic-duration",
+      status: "active",
+    });
+    assert.equal(
+      st.folders["financial-risk"]!.syllabusChecklist.find((i) => i.id === "topic-duration")?.status,
+      "active",
+    );
+
+    // Bind chat_frm to financial-risk; inherits folder pedagogy + context!
+    const boundSnap = host.call<SessionPedagogySnapshot>("bind-session-folder", {
+      sessionId: "chat_frm",
+      folderId: "financial-risk",
+    });
+    assert.equal(boundSnap.folderId, "financial-risk");
+    assert.equal(boundSnap.bindingSource, "explicit");
+    assert.equal(boundSnap.pedagogySource, "folder");
+    assert.equal(boundSnap.hasOverride, false);
+    assert.equal(boundSnap.effective.primaryProfile, "model-conditional");
+    assert.equal(boundSnap.effective.secondaryProfile, "applied-quant");
+
+    // Verify registered instructions across all 3 agents contain folder context + verified tools + active topic.
+    for (const agent of ["prober", "teacher", "practice"] as const) {
+      const texts = host.instructionsFor(agent);
+      assert.equal(texts.length, 1);
+      assert.match(texts[0]!, /Financial Risk Management/);
+      assert.match(texts[0]!, /Always verify convexity signs/);
+      assert.match(texts[0]!, /\/courses\/risk\/syllabus\.md/);
+      assert.match(texts[0]!, /\/courses\/risk\/notes\/duration-traps\.md/);
+      assert.match(texts[0]!, /Interest Rate Risk > Duration & Convexity/);
+      assert.match(texts[0]!, /`pdf`/);
+    }
+
+    // Override pedagogy for chat_frm -> session override beats folder pedagogy while preserving folder materials!
+    const overriddenSnap = host.call<SessionPedagogySnapshot>("set-session-config", {
+      sessionId: "chat_frm",
+      config: {
+        primaryProfile: "applied-quant",
+        targetDepth: "L5",
+        familiarityHint: "exam-polish",
+      },
+    });
+    assert.equal(overriddenSnap.pedagogySource, "session");
+    assert.equal(overriddenSnap.hasOverride, true);
+    assert.equal(overriddenSnap.effective.primaryProfile, "applied-quant");
+    assert.equal(overriddenSnap.folderId, "financial-risk");
+    assert.match(host.instructionsFor("teacher")[0]!, /Primary Epistemology: Applied Quant/);
+    assert.match(host.instructionsFor("teacher")[0]!, /Financial Risk Management/);
+
+    // Clear session override -> falls back to folder pedagogy (not workspace default)!
+    const resetSnap = host.call<SessionPedagogySnapshot>("clear-session-config", {
+      sessionId: "chat_frm",
+    });
+    assert.equal(resetSnap.pedagogySource, "folder");
+    assert.equal(resetSnap.hasOverride, false);
+    assert.equal(resetSnap.effective.primaryProfile, "model-conditional");
+
+    // Synchronous turn-started routing toggles between unbound session (0 instructions) and folder-bound session!
+    host.fireAppEvent({ type: "turn-started", chatId: "chat_unbound" });
+    assert.equal(host.instructions.size, 0);
+
+    host.fireAppEvent({ type: "turn-started", chatId: "chat_frm" });
+    assert.equal(host.instructions.size, 3);
+    assert.match(host.instructionsFor("teacher")[0]!, /Financial Risk Management/);
+
+    // Removing a parent syllabus item reparents its children cleanly without breaking validation.
+    const afterRemoveParent = host.call<PluginStateSnapshot>("remove-syllabus-item", {
+      folderId: "financial-risk",
+      itemId: "mod-1",
+    });
+    const child = afterRemoveParent.folders["financial-risk"]!.syllabusChecklist.find(
+      (i) => i.id === "topic-duration",
+    );
+    assert.ok(child);
+    assert.equal(child.parentId, undefined);
+
+    // Strict RPC validation rejects malformed paths, unknown folder IDs, and oversized arrays.
+    assert.throws(
+      () => host.call("bind-session-folder", { sessionId: "chat_frm", folderId: "unknown-folder" }),
+      /Unknown folderId/,
+    );
+    assert.throws(
+      () =>
+        host.call("add-folder-path", {
+          folderId: "financial-risk",
+          path: "/courses/risk/bad\0file.md",
+        }),
+      /NUL|control/i,
+    );
+    assert.throws(
+      () =>
+        host.call("add-folder-path", {
+          folderId: "financial-risk",
+          path: "/courses/risk/bad\nfile.md",
+        }),
+      /control/i,
+    );
+    assert.throws(
+      () =>
+        host.call("upsert-folder", {
+          folder: {
+            folderId: "too-many",
+            name: "Too Many Paths",
+            pedagogy: DEFAULT_PEDAGOGY_CONFIG,
+            instructions: "",
+            attachedPaths: Array.from({ length: MAX_FOLDER_PATHS + 1 }, (_, i) => `/c/${i}.md`),
+            syllabusChecklist: [],
+          },
+        }),
+      /exceeds maximum/i,
+    );
+
+    // Deleting a folder cascades cleanly to sessionFolders and clears instructions for the active session.
+    const afterDelete = host.call<PluginStateSnapshot>("delete-folder", {
+      folderId: "financial-risk",
+    });
+    assert.equal(afterDelete.folders["financial-risk"], undefined);
+    assert.equal(afterDelete.sessionFolders.chat_frm, undefined);
+    assert.equal(host.instructions.size, 0);
+
+    dispose();
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("backend feature-detects optional future host folder APIs on ctx.learning without reading host files", () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lh-dp-hostfolder-"));
+  const dataDir = path.join(tempRoot, "data");
+  try {
+    const host = createMockBackendHost(
+      dataDir,
+      { chat_in_sidebar: { id: "chat_in_sidebar", messages: [] } },
+      {
+        getSourceOrganization() {
+          return {
+            version: 1,
+            folders: [{ id: "folder-quant", name: "Quantitative Finance", parentId: null }],
+            placements: {
+              chat_in_sidebar: { folderId: "folder-quant" },
+            },
+          };
+        },
+      },
+    );
+    const dispose = activate(host.ctx);
+
+    const state = host.call<PluginStateSnapshot>("get-state");
+    assert.equal(state.hostFolderApiSupported, true);
+    assert.deepEqual(state.hostFolders, [
+      { id: "folder-quant", name: "Quantitative Finance", parentId: null },
+    ]);
+
+    host.call("upsert-folder", {
+      folder: {
+        folderId: "folder-quant",
+        name: "Quantitative Finance",
+        pedagogy: {
+          primaryProfile: "applied-quant",
+          targetDepth: "L4",
+          familiarityHint: "working",
+        },
+        instructions: "Check dimensional consistency in every stochastic calculus step.",
+        attachedPaths: ["/courses/quant/notes.md"],
+        syllabusChecklist: [],
+      },
+    });
+
+    // Without any explicit sessionFolders entry, turn-started resolves host placement automatically!
+    host.fireAppEvent({ type: "turn-started", chatId: "chat_in_sidebar" });
+    const snap = host.call<SessionPedagogySnapshot>("get-session-state", {
+      sessionId: "chat_in_sidebar",
+    });
+    assert.equal(snap.bindingSource, "host");
+    assert.equal(snap.folderId, "folder-quant");
+    assert.equal(snap.pedagogySource, "folder");
+    assert.match(host.instructionsFor("teacher")[0]!, /Quantitative Finance/);
+
+    dispose();
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("backend refuses activation when saved state has a newer schema version (> 2)", () => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lh-dp-schema-"));
   const dataDir = path.join(tempRoot, "data");
   try {
@@ -263,7 +524,6 @@ test("built dist/ package satisfies LearnHarness v0.9.2 manifest rules and dist/
     return;
   }
 
-  // Validate dist/manifest.json against exact v0.9.2 manifest constraints.
   const manifestPath = path.join(distDir, "manifest.json");
   const rawManifest = fs.readFileSync(manifestPath);
   assert.ok(rawManifest.length <= 32 * 1024, "manifest.json must be <= 32 KiB");
@@ -271,7 +531,7 @@ test("built dist/ package satisfies LearnHarness v0.9.2 manifest rules and dist/
   assert.equal(manifest.apiVersion, 1);
   assert.equal(manifest.id, "learnharness-domain-pedagogy");
   assert.match(String(manifest.id), /^[a-z0-9]+(?:-[a-z0-9]+)*$/);
-  assert.match(String(manifest.version), /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/);
+  assert.equal(manifest.version, "0.2.0");
   assert.equal(manifest.minAppVersion, "0.9.2");
   assert.equal(manifest.main, "main.js");
   assert.equal(manifest.backend, "backend.cjs");
@@ -288,7 +548,6 @@ test("built dist/ package satisfies LearnHarness v0.9.2 manifest rules and dist/
   assert.equal(fs.existsSync(path.join(distDir, "data")), false, "dist/ must never contain data/");
   assert.equal(fs.existsSync(path.join(distDir, "node_modules")), false, "dist/ must never contain node_modules/");
 
-  // Load the actual compiled dist/backend.cjs bundle in Node via CJS require!
   const require = createRequire(import.meta.url);
   const loaded = require(path.join(distDir, "backend.cjs")) as PluginBackendModule;
   assert.equal(typeof loaded.activate, "function");
@@ -301,21 +560,39 @@ test("built dist/ package satisfies LearnHarness v0.9.2 manifest rules and dist/
     assert.equal(typeof cleanup, "function");
     assert.equal(host.instructions.size, 0);
 
-    const snap = host.call<SessionPedagogySnapshot>("set-session-config", {
-      sessionId: "dist_smoke_econ",
-      config: {
-        primaryProfile: "model-conditional",
-        secondaryProfile: "applied-quant",
-        targetDepth: "L4",
-        familiarityHint: "exam-polish",
+    host.call("upsert-folder", {
+      folder: {
+        folderId: "risk-dist",
+        name: "Financial Risk Management",
+        pedagogy: {
+          primaryProfile: "model-conditional",
+          secondaryProfile: "applied-quant",
+          targetDepth: "L4",
+          familiarityHint: "exam-polish",
+        },
+        instructions: "Require basis-point calibration.",
+        attachedPaths: ["/courses/risk/syllabus.md"],
+        syllabusChecklist: [
+          {
+            id: "dur",
+            title: "Duration & Convexity",
+            attachedPaths: ["/courses/risk/lectures/04-duration.pdf"],
+            status: "active",
+          },
+        ],
       },
     });
-    assert.equal(snap.hasOverride, true);
+    const snap = host.call<SessionPedagogySnapshot>("bind-session-folder", {
+      sessionId: "dist_smoke_econ",
+      folderId: "risk-dist",
+    });
+    assert.equal(snap.folderId, "risk-dist");
     assert.equal(host.instructionsFor("prober").length, 1);
     assert.equal(host.instructionsFor("teacher").length, 1);
     assert.equal(host.instructionsFor("practice").length, 1);
     assert.match(host.instructionsFor("teacher")[0]!, /Assumptions & Regime Box/);
     assert.match(host.instructionsFor("teacher")[0]!, /Devil's-Advocate Oral-Defense/i);
+    assert.match(host.instructionsFor("teacher")[0]!, /\/courses\/risk\/lectures\/04-duration\.pdf/);
 
     (cleanup as () => void)();
     assert.equal(host.instructions.size, 0);
@@ -325,7 +602,7 @@ test("built dist/ package satisfies LearnHarness v0.9.2 manifest rules and dist/
 });
 
 test("release ZIP conforms to LearnHarness v0.9.2 strict Community Catalog archive rules", (t) => {
-  const zipPath = path.join(ROOT, "release", "learnharness-domain-pedagogy-0.1.0.zip");
+  const zipPath = path.join(ROOT, "release", "learnharness-domain-pedagogy-0.2.0.zip");
   if (!fs.existsSync(zipPath)) {
     t.skip("release ZIP not packaged yet; run npm run package first");
     return;
@@ -337,7 +614,6 @@ test("release ZIP conforms to LearnHarness v0.9.2 strict Community Catalog archi
   const u16 = (at: number) => zip.readUInt16LE(at);
   const u32 = (at: number) => zip.readUInt32LE(at);
 
-  // Locate EOCD (non-ZIP64, single-volume).
   const eocd = zip.length - 22;
   assert.equal(u32(eocd), 0x06054b50, "EOCD signature must be at end with zero comment");
   assert.equal(u16(eocd + 4), 0, "disk number must be 0");
@@ -409,4 +685,180 @@ test("release ZIP conforms to LearnHarness v0.9.2 strict Community Catalog archi
     "styles.css",
   ];
   assert.deepEqual([...files.keys()].sort(), expectedFiles);
+});
+
+test("real LearnHarness v0.9.2 verifyCommunityPluginPackage & createPluginHost E2E against disposable /tmp", async (t) => {
+  const lhRoot = path.resolve(process.env.LEARNHARNESS_DIR ?? path.join(ROOT, "..", "learnharness"));
+  const pkgVerifierPath = path.join(lhRoot, "src", "server", "community-plugin-package.ts");
+  const pluginHostPath = path.join(lhRoot, "src", "server", "plugin-host.ts");
+  const zipPath = path.join(ROOT, "release", "learnharness-domain-pedagogy-0.2.0.zip");
+
+  if (!fs.existsSync(pkgVerifierPath) || !fs.existsSync(pluginHostPath) || !fs.existsSync(zipPath)) {
+    t.skip("Requires local LearnHarness checkout and packaged 0.2.0 release ZIP");
+    return;
+  }
+
+  const { verifyCommunityPluginPackage } = (await import(
+    pathToFileURL(pkgVerifierPath).href
+  )) as {
+    verifyCommunityPluginPackage: (
+      zip: Buffer,
+      options: {
+        expectedId?: string;
+        expectedVersion?: string;
+        expectedApiVersion?: number;
+        appVersion?: string;
+      },
+    ) => { manifest: { id: string; version: string; minAppVersion: string }; sha256: string; files: Map<string, Buffer> };
+  };
+
+  const { createPluginHost } = (await import(pathToFileURL(pluginHostPath).href)) as {
+    createPluginHost: (deps: Record<string, unknown>) => {
+      initialize(): Promise<void>;
+      setCommunityEnabled(enabled: boolean): Promise<void>;
+      setEnabled(id: string, enabled: boolean): Promise<void>;
+      list(): Array<{ id: string; status: string; enabled: boolean; error?: string }>;
+      call(id: string, operation: string, input?: unknown): Promise<unknown>;
+      agentContributions(
+        context: { chatId: string; agent: PluginAgentKind },
+        reservedToolNames: readonly string[],
+      ): { instructions: string[]; tools: unknown[] };
+      dispose(): Promise<void>;
+    };
+  };
+
+  // 1. Verify release ZIP with real LearnHarness v0.9.2 package verifier.
+  const zipBytes = fs.readFileSync(zipPath);
+  const verified = verifyCommunityPluginPackage(zipBytes, {
+    expectedId: "learnharness-domain-pedagogy",
+    expectedVersion: "0.2.0",
+    expectedApiVersion: 1,
+    appVersion: "0.9.2",
+  });
+  assert.equal(verified.manifest.id, "learnharness-domain-pedagogy");
+  assert.equal(verified.manifest.version, "0.2.0");
+  assert.equal(verified.manifest.minAppVersion, "0.9.2");
+
+  // 2. Install extracted verified ZIP files into a disposable /tmp plugin host and test full E2E!
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lh-dp-real-host-e2e-"));
+  const pluginsDir = path.join(tempRoot, "plugins");
+  const distTarget = path.join(pluginsDir, "learnharness-domain-pedagogy", "dist");
+  fs.mkdirSync(distTarget, { recursive: true });
+  for (const [name, bytes] of verified.files) {
+    const out = path.join(distTarget, name);
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    fs.writeFileSync(out, bytes);
+  }
+
+  const eventListeners = new Set<(event: unknown) => void>();
+  const fireHostEvent = (event: unknown) => {
+    for (const listener of [...eventListeners]) listener(event);
+  };
+
+  const host = createPluginHost({
+    directory: pluginsDir,
+    appVersion: "0.9.2",
+    subscribeEvents(listener: (event: unknown) => void) {
+      eventListeners.add(listener);
+      return () => eventListeners.delete(listener);
+    },
+    createServices() {
+      return {
+        learning: {
+          directory: tempRoot,
+          listSessions: () => [],
+          getSession: () => null,
+          graph: () => ({ nodes: [], edges: [], chains: [], clusters: [], positions: {}, sources: [] }),
+          readGraphFile: () => {
+            throw new Error("Unused in E2E");
+          },
+        },
+        inference: {
+          catalog: async () => ({ providers: [], defaults: {} }),
+          stream: async function* () {},
+          complete: async () => ({ role: "assistant", content: [] }),
+        },
+        agents: { dispose() {} },
+        workers: { dispose() {} },
+        createBackgroundTool() {
+          throw new Error("Unused in E2E");
+        },
+      };
+    },
+  });
+
+  const prevCwd = process.cwd();
+  process.chdir(lhRoot);
+  try {
+    await host.initialize();
+    await host.setCommunityEnabled(true);
+    await host.setEnabled("learnharness-domain-pedagogy", true);
+
+    const listed = host.list().find((item) => item.id === "learnharness-domain-pedagogy");
+    assert.ok(listed);
+    assert.equal(listed.enabled, true);
+    assert.equal(listed.status, "active", `Plugin failed to activate: ${listed.error ?? ""}`);
+
+    // Untouched startup emits ZERO instructions.
+    assert.deepEqual(
+      host.agentContributions({ chatId: "chat_plain", agent: "teacher" }, []).instructions,
+      [],
+    );
+
+    // Configure Folder Context and bind session chat_frm through real host RPCs.
+    await host.call("learnharness-domain-pedagogy", "upsert-folder", {
+      folder: {
+        folderId: "frm-2026",
+        name: "Financial Risk Management",
+        pedagogy: {
+          primaryProfile: "model-conditional",
+          secondaryProfile: "applied-quant",
+          targetDepth: "L4",
+          familiarityHint: "working",
+        },
+        instructions: "Require basis-point calibration and explicit yield-curve assumptions.",
+        attachedPaths: ["/courses/risk/syllabus.md"],
+        syllabusChecklist: [
+          {
+            id: "dur",
+            title: "Duration & Convexity",
+            attachedPaths: ["/courses/risk/lectures/04-duration.pdf"],
+            status: "active",
+          },
+          {
+            id: "var",
+            title: "VaR & Expected Shortfall",
+            attachedPaths: [],
+            status: "queued",
+          },
+        ],
+      },
+    });
+    await host.call("learnharness-domain-pedagogy", "bind-session-folder", {
+      sessionId: "chat_frm",
+      folderId: "frm-2026",
+    });
+
+    fireHostEvent({ type: "turn-started", chatId: "chat_frm" });
+    for (const agent of ["prober", "teacher", "practice"] as const) {
+      const contribs = host.agentContributions({ chatId: "chat_frm", agent }, []);
+      assert.equal(contribs.instructions.length, 1, `Expected 1 instruction block for ${agent}`);
+      assert.match(contribs.instructions[0]!, /Financial Risk Management/);
+      assert.match(contribs.instructions[0]!, /\/courses\/risk\/syllabus\.md/);
+      assert.match(contribs.instructions[0]!, /\/courses\/risk\/lectures\/04-duration\.pdf/);
+      assert.match(contribs.instructions[0]!, /Duration & Convexity/);
+      assert.match(contribs.instructions[0]!, /`pdf`/);
+    }
+
+    // Switching turn-started back to unbound chat_plain clears registered instructions cleanly!
+    fireHostEvent({ type: "turn-started", chatId: "chat_plain" });
+    assert.deepEqual(
+      host.agentContributions({ chatId: "chat_plain", agent: "teacher" }, []).instructions,
+      [],
+    );
+  } finally {
+    process.chdir(prevCwd);
+    await host.dispose();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
 });

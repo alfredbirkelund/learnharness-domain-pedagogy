@@ -1,10 +1,10 @@
 {
   "name": "learnharness-domain-pedagogy",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "license": "AGPL-3.0-only",
-  "description": "LearnHarness v0.9.2 Community Plugin for domain-specific pedagogy profiles, target depth (L2–L5), familiarity calibration, and live Assumptions & Regime Box.",
+  "description": "LearnHarness v0.9.2 Community Plugin for domain-specific pedagogy profiles, target depth (L2–L5), familiarity calibration, Folder Contexts with course instructions, bound materials, syllabus checklist, and live Assumptions & Regime Box.",
   "scripts": {
     "sdk": "node scripts/build-sdk.mjs",
     "build": "node scripts/build.mjs",

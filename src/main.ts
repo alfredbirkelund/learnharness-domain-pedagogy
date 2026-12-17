@@ -4,11 +4,14 @@ import type {
   PluginButtonProps,
   PluginFocusableWidgetHandle,
   PluginFrontendContext,
+  PluginInputProps,
   PluginMarkdownProps,
   PluginSelectOption,
   PluginSelectProps,
   PluginSettingsSchema,
   PluginSidePanelContext,
+  PluginTextareaProps,
+  PluginTreeProps,
   PluginWidgetHandle,
 } from "learnharness-plugin-api";
 import {
@@ -19,23 +22,32 @@ import {
   FAMILIARITY_HINTS,
   FAMILIARITY_META,
   PROFILE_META,
+  STORAGE_SCHEMA_VERSION,
   TARGET_DEPTHS,
   cloneConfig,
+  cloneFolderContext,
   formatCompactPillLabel,
   isLegacyDefaultConfig,
-  resolveSessionConfig,
+  isLegacyPassthrough,
+  isValidFolderId,
+  normalizeAttachedPath,
+  resolveSessionContext,
+  slugifyEntityId,
   type AssumptionsRegimeEntry,
   type ConcreteDomainProfile,
   type DomainPedagogyProfile,
   type FamiliarityHint,
+  type FolderContextConfig,
   type InferredProfileRecommendation,
   type PedagogyPromptBundle,
   type PluginStateSnapshot,
   type SessionPedagogyConfig,
   type SessionPedagogySnapshot,
+  type SyllabusItem,
   type TargetDepth,
 } from "./contract.ts";
 import { assemblePromptBundle } from "./prompts.ts";
+import { SyllabusTreeController, pathBasename } from "./syllabus-tree.ts";
 import { extractAssumptionsRegimeBoxes, extractProbeRecommendation } from "./transcript.ts";
 
 const SESSIONS = ["teaching", "practice"] as const;
@@ -49,6 +61,15 @@ const AGENT_OPTIONS: readonly PluginSelectOption[] = [
   { value: "prober", label: "Prober" },
   { value: "practice", label: "Practice" },
 ];
+
+interface DesktopBridge {
+  chooseAttachmentFolder?: () => Promise<string | null>;
+}
+
+function getDesktopFolderPicker(): (() => Promise<string | null>) | null {
+  const lh = (globalThis as { lh?: DesktopBridge }).lh;
+  return typeof lh?.chooseAttachmentFolder === "function" ? lh.chooseAttachmentFolder : null;
+}
 
 function profileOptions(): PluginSelectOption[] {
   return DOMAIN_PROFILES.map((id) => ({ value: id, label: PROFILE_META[id].label }));
@@ -75,6 +96,29 @@ function familiarityOptions(): PluginSelectOption[] {
   return FAMILIARITY_HINTS.map((id) => ({ value: id, label: FAMILIARITY_META[id].label }));
 }
 
+function sortedFolders(folders: Record<string, FolderContextConfig>): FolderContextConfig[] {
+  return Object.values(folders).sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) ||
+    a.folderId.localeCompare(b.folderId),
+  );
+}
+
+function folderSelectOptions(folders: Record<string, FolderContextConfig>): PluginSelectOption[] {
+  const options: PluginSelectOption[] = [{ value: "", label: "None (Session Only)" }];
+  for (const folder of sortedFolders(folders)) {
+    options.push({ value: folder.folderId, label: `${folder.name} (${folder.folderId})` });
+  }
+  return options;
+}
+
+function parentTopicOptions(items: readonly SyllabusItem[]): PluginSelectOption[] {
+  const options: PluginSelectOption[] = [{ value: "", label: "Top-level topic" }];
+  for (const item of items) {
+    options.push({ value: item.id, label: item.title });
+  }
+  return options;
+}
+
 function effectiveVisualProfile(
   config: SessionPedagogyConfig,
   inferred?: InferredProfileRecommendation | null,
@@ -91,10 +135,10 @@ function previewMarkdownFor(
   const text = bundle[agent];
   if (text) return text;
   return [
-    "**Legacy passthrough active (`axiomatic` · `L4` · `auto` familiarity).**",
+    "**Legacy passthrough active (`axiomatic` · `L4` · `auto` familiarity, no folder context).**",
     "",
     "No extra system instructions are injected for this agent, so LearnHarness runs with its unmodified built-in prompt.",
-    "Select a domain profile, secondary blend, target depth other than `L4`, or starting familiarity hint to inject tailored pedagogy rules.",
+    "Bind a Folder Context or select a domain profile, secondary blend, target depth other than `L4`, or starting familiarity hint to inject tailored instructions.",
   ].join("\n");
 }
 
@@ -102,12 +146,37 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function summarizeSyllabus(items: readonly SyllabusItem[]): string {
+  const done = items.filter((item) => item.status === "done").length;
+  const active = items.filter((item) => item.status === "active").length;
+  const queued = items.length - done - active;
+  return `${done}/${items.length} done · ${active} active · ${queued} queued`;
+}
+
+function makeField(doc: Document, labelText: string) {
+  const wrap = doc.createElement("div");
+  wrap.className = "lh-dp-field";
+  const label = doc.createElement("span");
+  label.className = "lh-dp-field-label";
+  label.textContent = labelText;
+  const slot = doc.createElement("div");
+  slot.className = "lh-dp-field-control";
+  const hint = doc.createElement("p");
+  hint.className = "lh-dp-field-hint";
+  wrap.append(label, slot, hint);
+  return { wrap, slot, hint };
+}
+
 export async function activate(ctx: PluginFrontendContext): Promise<() => void> {
   let state: PluginStateSnapshot = {
-    version: 1,
+    version: STORAGE_SCHEMA_VERSION,
     revision: 0,
     defaults: cloneConfig(DEFAULT_PEDAGOGY_CONFIG),
     sessions: {},
+    folders: {},
+    sessionFolders: {},
+    hostFolders: [],
+    hostFolderApiSupported: false,
     activeSessionId: null,
   };
   let disposed = false;
@@ -146,13 +215,14 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
     return task;
   }
 
-  // Dedicated Settings page: workspace defaults + live prompt preview + reset.
+  // Dedicated Settings page: workspace defaults + Folder Contexts manager + live compiled preview.
   const unregisterSettings = ctx.registerSettings((container, signal) => {
     if (signal.aborted) return;
     const doc = container.ownerDocument;
     const root = doc.createElement("div");
     root.className = "lh-dp-settings";
 
+    // --- Section 1: Workspace Pedagogy Defaults ---
     const header = doc.createElement("div");
     header.className = "lh-dp-settings-head";
     const titleWrap = doc.createElement("div");
@@ -163,7 +233,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
     const subtitle = doc.createElement("p");
     subtitle.className = "lh-dp-muted";
     subtitle.textContent =
-      "Applies to teaching and practice sessions without a per-session override. Untouched defaults (Axiomatic · L4 · Auto) keep LearnHarness's native prompt unchanged.";
+      "Applies to teaching and practice sessions without a bound Folder Context or per-session override. Untouched defaults (Axiomatic · L4 · Auto) keep LearnHarness's native prompt unchanged.";
     titleWrap.append(heading, subtitle);
 
     const statusBar = doc.createElement("div");
@@ -187,22 +257,200 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
     previewHead.className = "lh-dp-row-between";
     const previewTitle = doc.createElement("span");
     previewTitle.className = "lh-dp-section-label";
-    previewTitle.textContent = "Effective Instruction Preview";
+    previewTitle.textContent = "Default Instruction Preview";
     const previewTabsSlot = doc.createElement("div");
     previewHead.append(previewTitle, previewTabsSlot);
     const previewBody = doc.createElement("div");
     previewBody.className = "lh-dp-preview-box";
     previewSection.append(previewHead, previewBody);
 
-    root.append(header, errorBanner, rowsHost, previewSection);
+    // --- Section 2: Folder Contexts Manager ---
+    const foldersSection = doc.createElement("section");
+    foldersSection.className = "lh-dp-card lh-dp-stack-sm";
+    const foldersHead = doc.createElement("div");
+    foldersHead.className = "lh-dp-row-between";
+    const foldersTitleWrap = doc.createElement("div");
+    foldersTitleWrap.className = "lh-dp-stack-xs";
+    const foldersHeading = doc.createElement("h3");
+    foldersHeading.className = "lh-dp-heading";
+    foldersHeading.textContent = "Folder Contexts (Course Projects)";
+    const foldersSubtitle = doc.createElement("p");
+    foldersSubtitle.className = "lh-dp-muted";
+    foldersSubtitle.textContent =
+      "Bind pedagogy profiles, custom course instructions, local material paths, and syllabus checklists to folders. Bind any session to a folder from the Pedagogy side panel to inherit its full context automatically.";
+    foldersTitleWrap.append(foldersHeading, foldersSubtitle);
+    const newFolderSlot = doc.createElement("span");
+    foldersHead.append(foldersTitleWrap, newFolderSlot);
+
+    const hostFoldersNote = doc.createElement("div");
+    hostFoldersNote.className = "lh-dp-host-folders";
+    hostFoldersNote.hidden = true;
+
+    const folderListHost = doc.createElement("div");
+    folderListHost.className = "lh-dp-stack-sm";
+
+    // Folder editor panel (created/toggled in-place)
+    const editorCard = doc.createElement("div");
+    editorCard.className = "lh-dp-editor-card lh-dp-stack-sm";
+    editorCard.hidden = true;
+
+    const editorTitleRow = doc.createElement("div");
+    editorTitleRow.className = "lh-dp-row-between";
+    const editorHeading = doc.createElement("span");
+    editorHeading.className = "lh-dp-section-label";
+    editorHeading.textContent = "Edit Folder Context";
+    const editorModeBadge = doc.createElement("span");
+    editorModeBadge.className = "lh-dp-mono-muted";
+    editorTitleRow.append(editorHeading, editorModeBadge);
+
+    const folderErrorBanner = doc.createElement("p");
+    folderErrorBanner.className = "lh-dp-error";
+    folderErrorBanner.setAttribute("role", "alert");
+    folderErrorBanner.hidden = true;
+
+    const nameField = makeField(doc, "Folder / Course Name");
+    nameField.hint.textContent = "Display name shown in the Pedagogy panel and top bar (e.g., Financial Risk Management).";
+    const idField = makeField(doc, "Folder ID");
+    idField.hint.textContent = "Stable slug or sidebar folder ID (letters, digits, ., _, -).";
+
+    const folderPrimaryField = makeField(doc, "Folder Domain Profile");
+    const folderSecondaryField = makeField(doc, "Folder Secondary Blend");
+    const folderDepthField = makeField(doc, "Folder Target Depth (L2–L5)");
+    const folderFamiliarityField = makeField(doc, "Folder Familiarity Entry");
+
+    const instructionsField = makeField(doc, "Custom Course Instructions");
+    instructionsField.hint.textContent =
+      "Injected into every Prober, Teacher, and Practice turn inside this folder (exam rubric, notation rules, textbook conventions).";
+
+    const pathsWrap = doc.createElement("div");
+    pathsWrap.className = "lh-dp-field";
+    const pathsLabel = doc.createElement("span");
+    pathsLabel.className = "lh-dp-field-label";
+    pathsLabel.textContent = "Attached Course Files & Folders";
+    const pathsAddRow = doc.createElement("div");
+    pathsAddRow.className = "lh-dp-inline-form";
+    const pathInputSlot = doc.createElement("div");
+    pathInputSlot.className = "lh-dp-grow";
+    const addPathBtnSlot = doc.createElement("span");
+    const pickFolderBtnSlot = doc.createElement("span");
+    pathsAddRow.append(pathInputSlot, addPathBtnSlot, pickFolderBtnSlot);
+    const pathsHint = doc.createElement("p");
+    pathsHint.className = "lh-dp-field-hint";
+    pathsHint.textContent =
+      "Add local file or directory paths (e.g., /courses/risk/syllabus.md or /courses/risk/lectures). Agents inspect them on demand via ls, find, grep, read, and pdf.";
+    const draftPathsList = doc.createElement("div");
+    draftPathsList.className = "lh-dp-path-list";
+    pathsWrap.append(pathsLabel, pathsAddRow, pathsHint, draftPathsList);
+
+    const editorActions = doc.createElement("div");
+    editorActions.className = "lh-dp-action-row";
+    const saveFolderSlot = doc.createElement("span");
+    const cancelFolderSlot = doc.createElement("span");
+    editorActions.append(saveFolderSlot, cancelFolderSlot);
+
+    const folderPreviewWrap = doc.createElement("div");
+    folderPreviewWrap.className = "lh-dp-stack-sm";
+    const folderPreviewHead = doc.createElement("div");
+    folderPreviewHead.className = "lh-dp-row-between";
+    const folderPreviewLabel = doc.createElement("span");
+    folderPreviewLabel.className = "lh-dp-section-label";
+    folderPreviewLabel.textContent = "Live Compiled Folder Instruction Preview";
+    const folderPreviewTabsSlot = doc.createElement("div");
+    folderPreviewHead.append(folderPreviewLabel, folderPreviewTabsSlot);
+    const folderPreviewBody = doc.createElement("div");
+    folderPreviewBody.className = "lh-dp-preview-box";
+    folderPreviewWrap.append(folderPreviewHead, folderPreviewBody);
+
+    editorCard.append(
+      editorTitleRow,
+      folderErrorBanner,
+      nameField.wrap,
+      idField.wrap,
+      folderPrimaryField.wrap,
+      folderSecondaryField.wrap,
+      folderDepthField.wrap,
+      folderFamiliarityField.wrap,
+      instructionsField.wrap,
+      pathsWrap,
+      editorActions,
+      folderPreviewWrap,
+    );
+
+    foldersSection.append(foldersHead, hostFoldersNote, folderListHost, editorCard);
+    root.append(header, errorBanner, rowsHost, previewSection, foldersSection);
     container.append(root);
 
     let previewAgent: PluginAgentKind = "teacher";
+    let folderPreviewAgent: PluginAgentKind = "teacher";
     let saving = false;
+
+    interface FolderEditorDraft {
+      isNew: boolean;
+      folderId: string;
+      idManuallyEdited: boolean;
+      name: string;
+      pedagogy: SessionPedagogyConfig;
+      instructions: string;
+      attachedPaths: string[];
+      syllabusChecklist: SyllabusItem[];
+      pathInput: string;
+    }
+
+    let editorDraft: FolderEditorDraft | null = null;
+    const dynamicDisposers: (() => void)[] = [];
+    const draftPathDisposers: (() => void)[] = [];
+
+    const clearDynamic = (list: (() => void)[]) => {
+      list.splice(0).forEach((fn) => {
+        try {
+          fn();
+        } catch {
+          // Ignore stale cleanup.
+        }
+      });
+    };
 
     const setError = (msg: string | null) => {
       errorBanner.hidden = !msg;
       errorBanner.textContent = msg ?? "";
+    };
+
+    const setFolderError = (msg: string | null) => {
+      folderErrorBanner.hidden = !msg;
+      folderErrorBanner.textContent = msg ?? "";
+    };
+
+    const openNewFolder = (preset?: { id: string; name: string }) => {
+      setFolderError(null);
+      editorDraft = {
+        isNew: true,
+        folderId: preset?.id ?? "",
+        idManuallyEdited: Boolean(preset?.id),
+        name: preset?.name ?? "",
+        pedagogy: cloneConfig(state.defaults),
+        instructions: "",
+        attachedPaths: [],
+        syllabusChecklist: [],
+        pathInput: "",
+      };
+      render();
+    };
+
+    const openEditFolder = (folder: FolderContextConfig) => {
+      setFolderError(null);
+      const copy = cloneFolderContext(folder);
+      editorDraft = {
+        isNew: false,
+        folderId: copy.folderId,
+        idManuallyEdited: true,
+        name: copy.name,
+        pedagogy: copy.pedagogy,
+        instructions: copy.instructions,
+        attachedPaths: copy.attachedPaths,
+        syllabusChecklist: copy.syllabusChecklist,
+        pathInput: "",
+      };
+      render();
     };
 
     const saveDefaults = async (patch: Partial<SessionPedagogyConfig>) => {
@@ -341,6 +589,523 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       { signal },
     );
 
+    const newFolderBtn = ctx.ui.mountButton(
+      newFolderSlot,
+      {
+        label: "New folder context",
+        variant: "default",
+        size: "sm",
+        onClick: () => openNewFolder(),
+      },
+      { signal },
+    );
+
+    // Editor controlled widgets
+    const folderNameInput: PluginFocusableWidgetHandle<PluginInputProps> = ctx.ui.mountInput(
+      nameField.slot,
+      {
+        label: "Folder name",
+        value: "",
+        placeholder: "Financial Risk Management",
+        onChange(value) {
+          if (!editorDraft) return;
+          editorDraft.name = value;
+          if (editorDraft.isNew && !editorDraft.idManuallyEdited) {
+            editorDraft.folderId = value.trim()
+              ? slugifyEntityId(value, Object.keys(state.folders), "course-folder")
+              : "";
+          }
+          renderEditor();
+        },
+      },
+      { signal },
+    );
+
+    const folderIdInput: PluginFocusableWidgetHandle<PluginInputProps> = ctx.ui.mountInput(
+      idField.slot,
+      {
+        label: "Folder ID",
+        value: "",
+        placeholder: "financial-risk-management",
+        onChange(value) {
+          if (!editorDraft || !editorDraft.isNew) return;
+          editorDraft.idManuallyEdited = true;
+          editorDraft.folderId = value;
+          renderEditor();
+        },
+      },
+      { signal },
+    );
+
+    const folderPrimarySelect = ctx.ui.mountSelect(
+      folderPrimaryField.slot,
+      {
+        label: "Folder domain profile",
+        value: DEFAULT_PEDAGOGY_CONFIG.primaryProfile,
+        options: profileOptions(),
+        onChange(value) {
+          if (!editorDraft) return;
+          editorDraft.pedagogy = {
+            ...editorDraft.pedagogy,
+            primaryProfile: value as DomainPedagogyProfile,
+          };
+          if (editorDraft.pedagogy.secondaryProfile === editorDraft.pedagogy.primaryProfile) {
+            delete editorDraft.pedagogy.secondaryProfile;
+          }
+          renderEditor();
+        },
+      },
+      { signal },
+    );
+
+    const folderSecondarySelect = ctx.ui.mountSelect(
+      folderSecondaryField.slot,
+      {
+        label: "Folder secondary blend",
+        value: "none",
+        options: secondaryOptions(DEFAULT_PEDAGOGY_CONFIG.primaryProfile),
+        onChange(value) {
+          if (!editorDraft) return;
+          const next = cloneConfig(editorDraft.pedagogy);
+          if (value === "none") delete next.secondaryProfile;
+          else next.secondaryProfile = value as ConcreteDomainProfile;
+          editorDraft.pedagogy = next;
+          renderEditor();
+        },
+      },
+      { signal },
+    );
+
+    const folderDepthControl = ctx.ui.mountSegmentedControl(
+      folderDepthField.slot,
+      {
+        label: "Folder target depth",
+        value: DEFAULT_PEDAGOGY_CONFIG.targetDepth,
+        options: depthOptions(),
+        onChange(value) {
+          if (!editorDraft) return;
+          editorDraft.pedagogy = {
+            ...editorDraft.pedagogy,
+            targetDepth: value as TargetDepth,
+          };
+          renderEditor();
+        },
+      },
+      { signal },
+    );
+
+    const folderFamiliaritySelect = ctx.ui.mountSelect(
+      folderFamiliarityField.slot,
+      {
+        label: "Folder familiarity hint",
+        value: DEFAULT_PEDAGOGY_CONFIG.familiarityHint,
+        options: familiarityOptions(),
+        onChange(value) {
+          if (!editorDraft) return;
+          editorDraft.pedagogy = {
+            ...editorDraft.pedagogy,
+            familiarityHint: value as FamiliarityHint,
+          };
+          renderEditor();
+        },
+      },
+      { signal },
+    );
+
+    const folderInstructionsInput: PluginFocusableWidgetHandle<PluginTextareaProps> =
+      ctx.ui.mountTextarea(
+        instructionsField.slot,
+        {
+          label: "Custom course instructions",
+          value: "",
+          rows: 5,
+          placeholder:
+            "State course scope, preferred notation, textbook edition, grading rubric, or exam focus...",
+          onChange(value) {
+            if (!editorDraft) return;
+            editorDraft.instructions = value;
+            renderEditor();
+          },
+        },
+        { signal },
+      );
+
+    const draftPathInput = ctx.ui.mountInput(
+      pathInputSlot,
+      {
+        label: "Attach file or folder path",
+        value: "",
+        placeholder: "/courses/risk/syllabus.md",
+        onChange(value) {
+          if (!editorDraft) return;
+          editorDraft.pathInput = value;
+          draftPathInput.update({ value });
+        },
+      },
+      { signal },
+    );
+
+    const addDraftPath = (rawPath: string) => {
+      if (!editorDraft) return;
+      try {
+        const clean = normalizeAttachedPath(rawPath);
+        setFolderError(null);
+        if (!editorDraft.attachedPaths.includes(clean)) {
+          editorDraft.attachedPaths = [...editorDraft.attachedPaths, clean];
+        }
+        editorDraft.pathInput = "";
+        renderEditor();
+      } catch (error) {
+        setFolderError(errorMessage(error));
+      }
+    };
+
+    const addPathBtn = ctx.ui.mountButton(
+      addPathBtnSlot,
+      {
+        label: "Add path",
+        variant: "outline",
+        size: "sm",
+        onClick() {
+          if (!editorDraft) return;
+          addDraftPath(editorDraft.pathInput);
+        },
+      },
+      { signal },
+    );
+
+    const desktopPicker = getDesktopFolderPicker();
+    let pickFolderBtn: PluginWidgetHandle<PluginButtonProps> | undefined;
+    if (desktopPicker) {
+      pickFolderBtn = ctx.ui.mountButton(
+        pickFolderBtnSlot,
+        {
+          label: "Browse folder…",
+          variant: "ghost",
+          size: "sm",
+          async onClick() {
+            const selected = await desktopPicker();
+            if (signal.aborted || !selected) return;
+            addDraftPath(selected);
+          },
+        },
+        { signal },
+      );
+    } else {
+      pickFolderBtnSlot.hidden = true;
+    }
+
+    const saveFolderBtn = ctx.ui.mountButton(
+      saveFolderSlot,
+      {
+        label: "Save folder",
+        variant: "default",
+        size: "sm",
+        async onClick() {
+          if (!editorDraft) return;
+          const draft = editorDraft;
+          const trimmedName = draft.name.trim();
+          const finalId = draft.folderId.trim() || (trimmedName ? slugifyEntityId(trimmedName, Object.keys(state.folders), "course-folder") : "");
+          if (!trimmedName) {
+            setFolderError("Folder name is required.");
+            return;
+          }
+          if (!isValidFolderId(finalId)) {
+            setFolderError("Folder ID must start with a letter/digit and use only letters, digits, '.', '_', or '-'.");
+            return;
+          }
+          if (draft.isNew && Object.hasOwn(state.folders, finalId)) {
+            setFolderError(`A folder context with ID "${finalId}" already exists.`);
+            return;
+          }
+          saving = true;
+          setFolderError(null);
+          render();
+          try {
+            const accepted = await ctx.call<PluginStateSnapshot>("upsert-folder", {
+              folder: {
+                folderId: finalId,
+                name: trimmedName,
+                pedagogy: draft.pedagogy,
+                instructions: draft.instructions,
+                attachedPaths: draft.attachedPaths,
+                syllabusChecklist: draft.syllabusChecklist,
+              },
+            });
+            editorDraft = null;
+            applyState(accepted);
+          } catch (error) {
+            if (!signal.aborted) setFolderError(errorMessage(error));
+          } finally {
+            saving = false;
+            if (!signal.aborted) render();
+          }
+        },
+      },
+      { signal },
+    );
+
+    const cancelFolderBtn = ctx.ui.mountButton(
+      cancelFolderSlot,
+      {
+        label: "Cancel",
+        variant: "outline",
+        size: "sm",
+        onClick() {
+          editorDraft = null;
+          setFolderError(null);
+          render();
+        },
+      },
+      { signal },
+    );
+
+    const folderPreviewTabs = ctx.ui.mountSegmentedControl(
+      folderPreviewTabsSlot,
+      {
+        label: "Folder preview agent",
+        value: folderPreviewAgent,
+        options: AGENT_OPTIONS,
+        onChange(value) {
+          folderPreviewAgent = value as PluginAgentKind;
+          renderEditor();
+        },
+      },
+      { signal },
+    );
+
+    const folderPreviewMd = ctx.ui.mountMarkdown(
+      folderPreviewBody,
+      { text: "" },
+      { signal },
+    );
+
+    function renderEditor(): void {
+      if (signal.aborted) return;
+      editorCard.hidden = !editorDraft;
+      if (!editorDraft) {
+        clearDynamic(draftPathDisposers);
+        draftPathsList.replaceChildren();
+        return;
+      }
+      const draft = editorDraft;
+      editorHeading.textContent = draft.isNew ? "New Folder Context" : `Edit Folder: ${draft.name || draft.folderId}`;
+      editorModeBadge.textContent = draft.isNew ? "creating" : draft.folderId;
+
+      folderNameInput.update({ value: draft.name, disabled: saving });
+      folderIdInput.update({
+        value: draft.folderId,
+        disabled: saving || !draft.isNew,
+        readOnly: !draft.isNew,
+      });
+      folderPrimarySelect.update({ value: draft.pedagogy.primaryProfile, disabled: saving });
+      folderPrimaryField.hint.textContent = PROFILE_META[draft.pedagogy.primaryProfile].disciplines;
+      folderSecondarySelect.update({
+        value: draft.pedagogy.secondaryProfile ?? "none",
+        options: secondaryOptions(draft.pedagogy.primaryProfile),
+        disabled: saving,
+      });
+      folderSecondaryField.hint.textContent = draft.pedagogy.secondaryProfile
+        ? `Adds ${PROFILE_META[draft.pedagogy.secondaryProfile].shortLabel} check primitives.`
+        : "Optional secondary discipline lens.";
+      folderDepthControl.update({ value: draft.pedagogy.targetDepth, disabled: saving });
+      folderDepthField.hint.textContent = DEPTH_META[draft.pedagogy.targetDepth].description;
+      folderFamiliaritySelect.update({ value: draft.pedagogy.familiarityHint, disabled: saving });
+      folderFamiliarityField.hint.textContent = FAMILIARITY_META[draft.pedagogy.familiarityHint].description;
+      folderInstructionsInput.update({ value: draft.instructions, disabled: saving });
+      draftPathInput.update({ value: draft.pathInput, disabled: saving });
+      addPathBtn.update({ disabled: saving });
+      pickFolderBtn?.update({ disabled: saving });
+      saveFolderBtn.update({ disabled: saving });
+      cancelFolderBtn.update({ disabled: saving });
+
+      // Render attached path rows with clean disposers.
+      clearDynamic(draftPathDisposers);
+      draftPathsList.replaceChildren();
+      if (draft.attachedPaths.length === 0) {
+        const empty = doc.createElement("p");
+        empty.className = "lh-dp-muted";
+        empty.textContent = "No attached paths yet.";
+        draftPathsList.append(empty);
+      } else {
+        for (const filePath of draft.attachedPaths) {
+          const row = doc.createElement("div");
+          row.className = "lh-dp-path-row";
+          const code = doc.createElement("span");
+          code.className = "lh-dp-path-text";
+          code.textContent = filePath;
+          code.title = filePath;
+          const rmSlot = doc.createElement("span");
+          row.append(code, rmSlot);
+          draftPathsList.append(row);
+          const rmBtn = ctx.ui.mountButton(
+            rmSlot,
+            {
+              label: "Remove",
+              variant: "ghost",
+              size: "xs",
+              disabled: saving,
+              onClick() {
+                if (!editorDraft) return;
+                editorDraft.attachedPaths = editorDraft.attachedPaths.filter((p) => p !== filePath);
+                renderEditor();
+              },
+            },
+            { signal },
+          );
+          draftPathDisposers.push(() => rmBtn.dispose());
+        }
+      }
+
+      // Live compiled preview for the folder being edited.
+      const previewFolder: FolderContextConfig = {
+        folderId: draft.folderId.trim() || "preview-folder",
+        name: draft.name.trim() || "Untitled Folder",
+        pedagogy: draft.pedagogy,
+        instructions: draft.instructions,
+        attachedPaths: draft.attachedPaths,
+        syllabusChecklist: draft.syllabusChecklist,
+        updatedAt: "",
+      };
+      const compiled = assemblePromptBundle(draft.pedagogy, { folderContext: previewFolder });
+      folderPreviewTabs.update({ value: folderPreviewAgent });
+      folderPreviewMd.update({ text: previewMarkdownFor(compiled, folderPreviewAgent) });
+    }
+
+    function renderFolderList(): void {
+      clearDynamic(dynamicDisposers);
+      folderListHost.replaceChildren();
+      hostFoldersNote.replaceChildren();
+
+      const unconfiguredHost = state.hostFolders.filter(
+        (hf) => !Object.hasOwn(state.folders, hf.id),
+      );
+      if (unconfiguredHost.length > 0) {
+        hostFoldersNote.hidden = false;
+        const label = doc.createElement("span");
+        label.className = "lh-dp-muted";
+        label.textContent = "Discovered sidebar folders:";
+        hostFoldersNote.append(label);
+        for (const hf of unconfiguredHost) {
+          const slot = doc.createElement("span");
+          hostFoldersNote.append(slot);
+          const btn = ctx.ui.mountButton(
+            slot,
+            {
+              label: `Configure ${hf.name}`,
+              variant: "outline",
+              size: "xs",
+              disabled: saving,
+              onClick: () => openNewFolder({ id: hf.id, name: hf.name }),
+            },
+            { signal },
+          );
+          dynamicDisposers.push(() => btn.dispose());
+        }
+      } else {
+        hostFoldersNote.hidden = true;
+      }
+
+      const list = sortedFolders(state.folders);
+      if (list.length === 0) {
+        const empty = doc.createElement("p");
+        empty.className = "lh-dp-muted";
+        empty.textContent =
+          "No Folder Contexts configured yet. Click \"New folder context\" to bind course instructions, local materials, pedagogy, and a syllabus checklist.";
+        folderListHost.append(empty);
+        return;
+      }
+
+      for (const folder of list) {
+        const item = doc.createElement("div");
+        item.className = "lh-dp-folder-row";
+
+        const info = doc.createElement("div");
+        info.className = "lh-dp-stack-xs lh-dp-grow";
+        const topLine = doc.createElement("div");
+        topLine.className = "lh-dp-row";
+        const nameEl = doc.createElement("span");
+        nameEl.className = "lh-dp-folder-name";
+        nameEl.textContent = folder.name;
+        const idEl = doc.createElement("span");
+        idEl.className = "lh-dp-mono-muted";
+        idEl.textContent = folder.folderId;
+        const badgeSlotEl = doc.createElement("span");
+        topLine.append(nameEl, idEl, badgeSlotEl);
+
+        const metaLine = doc.createElement("p");
+        metaLine.className = "lh-dp-muted";
+        const pathCount = folder.attachedPaths.length;
+        const topicCount = folder.syllabusChecklist.length;
+        const instrSummary = folder.instructions.trim() ? "Custom instructions" : "No custom instructions";
+        metaLine.textContent = `${instrSummary} · ${pathCount} path${pathCount === 1 ? "" : "s"} · ${topicCount} syllabus topic${topicCount === 1 ? "" : "s"}`;
+        info.append(topLine, metaLine);
+
+        const actions = doc.createElement("div");
+        actions.className = "lh-dp-row";
+        const editSlot = doc.createElement("span");
+        const deleteSlot = doc.createElement("span");
+        actions.append(editSlot, deleteSlot);
+
+        item.append(info, actions);
+        folderListHost.append(item);
+
+        const fBadge = ctx.ui.mountBadge(
+          badgeSlotEl,
+          {
+            text: formatCompactPillLabel(folder.pedagogy),
+            color: PROFILE_META[folder.pedagogy.primaryProfile].badgeColor,
+          },
+          { signal },
+        );
+        const editBtn = ctx.ui.mountButton(
+          editSlot,
+          {
+            label: "Edit",
+            variant: "outline",
+            size: "xs",
+            disabled: saving,
+            onClick: () => openEditFolder(folder),
+          },
+          { signal },
+        );
+        const deleteBtn = ctx.ui.mountButton(
+          deleteSlot,
+          {
+            label: "Delete",
+            variant: "destructive",
+            size: "xs",
+            disabled: saving,
+            async onClick() {
+              saving = true;
+              setError(null);
+              render();
+              try {
+                const accepted = await ctx.call<PluginStateSnapshot>("delete-folder", {
+                  folderId: folder.folderId,
+                });
+                if (editorDraft && !editorDraft.isNew && editorDraft.folderId === folder.folderId) {
+                  editorDraft = null;
+                }
+                applyState(accepted);
+              } catch (error) {
+                if (!signal.aborted) setError(errorMessage(error));
+              } finally {
+                saving = false;
+                if (!signal.aborted) render();
+              }
+            },
+          },
+          { signal },
+        );
+        dynamicDisposers.push(
+          () => fBadge.dispose(),
+          () => editBtn.dispose(),
+          () => deleteBtn.dispose(),
+        );
+      }
+    }
+
     function render(): void {
       if (signal.aborted) return;
       const defaults = state.defaults;
@@ -358,6 +1123,9 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       previewTabsHandle.update({ value: previewAgent });
       const bundle = assemblePromptBundle(defaults);
       previewMdHandle.update({ text: previewMarkdownFor(bundle, previewAgent) });
+      newFolderBtn.update({ disabled: saving });
+      renderFolderList();
+      renderEditor();
     }
 
     render();
@@ -365,16 +1133,33 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
 
     return () => {
       stateListeners.delete(render);
+      clearDynamic(dynamicDisposers);
+      clearDynamic(draftPathDisposers);
       badgeHandle.dispose();
       resetHandle.dispose();
       rowsHandle.dispose();
       previewTabsHandle.dispose();
       previewMdHandle.dispose();
+      newFolderBtn.dispose();
+      folderNameInput.dispose();
+      folderIdInput.dispose();
+      folderPrimarySelect.dispose();
+      folderSecondarySelect.dispose();
+      folderDepthControl.dispose();
+      folderFamiliaritySelect.dispose();
+      folderInstructionsInput.dispose();
+      draftPathInput.dispose();
+      addPathBtn.dispose();
+      pickFolderBtn?.dispose();
+      saveFolderBtn.dispose();
+      cancelFolderBtn.dispose();
+      folderPreviewTabs.dispose();
+      folderPreviewMd.dispose();
       root.remove();
     };
   });
 
-  // Registered restorable Side Panel: per-session selector + live Assumptions & Regime Box.
+  // Registered restorable Side Panel: folder binding + overrides + attached materials + mountTree syllabus + Assumptions Box.
   const sidePanel = ctx.registerSidePanel({
     id: "pedagogy",
     title: "Pedagogy",
@@ -391,17 +1176,19 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         card.className = "lh-dp-card lh-dp-stack-sm";
         const heading = doc.createElement("h3");
         heading.className = "lh-dp-heading";
-        heading.textContent = "Domain Pedagogy";
+        heading.textContent = "Domain Pedagogy & Folder Contexts";
         const note = doc.createElement("p");
         note.className = "lh-dp-muted";
         note.textContent =
-          "Open any teaching or practice session to configure per-session pedagogy overrides and inspect live Assumptions & Regime Boxes.";
+          "Open any teaching or practice session to bind a Folder Context, manage attached materials and syllabus progress, configure per-session pedagogy overrides, and inspect live Assumptions & Regime Boxes.";
+        const folderSummary = doc.createElement("p");
+        folderSummary.className = "lh-dp-mono-muted";
         const metaRow = doc.createElement("div");
         metaRow.className = "lh-dp-row";
         const badgeSlot = doc.createElement("span");
         const settingsSlot = doc.createElement("span");
         metaRow.append(badgeSlot, settingsSlot);
-        card.append(heading, note, metaRow);
+        card.append(heading, note, folderSummary, metaRow);
         root.append(card);
 
         const badge = ctx.ui.mountBadge(
@@ -411,12 +1198,19 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         );
         const btn = ctx.ui.mountButton(
           settingsSlot,
-          { label: "Workspace settings", variant: "outline", size: "sm", onClick: () => ctx.app.openSettings() },
+          {
+            label: "Manage folders & defaults",
+            variant: "outline",
+            size: "sm",
+            onClick: () => ctx.app.openSettings(),
+          },
           { signal },
         );
         const sync = () => {
           if (signal.aborted) return;
           const legacy = isLegacyDefaultConfig(state.defaults);
+          const count = Object.keys(state.folders).length;
+          folderSummary.textContent = `${count} configured folder context${count === 1 ? "" : "s"}`;
           badge.update({
             text: `Default: ${formatCompactPillLabel(state.defaults)}`,
             color: legacy ? undefined : PROFILE_META[state.defaults.primaryProfile].badgeColor,
@@ -433,16 +1227,24 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       }
 
       const { sessionId, view } = context;
-      const initialResolved = resolveSessionConfig(state, sessionId);
+      const initialResolved = resolveSessionContext(state, sessionId);
+      const initialInferred = extractProbeRecommendation(view.messages);
       let sessionData: SessionPedagogySnapshot = {
         sessionId,
         effective: initialResolved.config,
+        pedagogySource: initialResolved.pedagogySource,
         hasOverride: initialResolved.hasOverride,
+        basePedagogy: initialResolved.basePedagogy,
         defaults: cloneConfig(state.defaults),
-        inferredFromProbe: extractProbeRecommendation(view.messages),
+        folder: initialResolved.folder,
+        folderId: initialResolved.folderId,
+        bindingSource: initialResolved.bindingSource,
+        inferredFromProbe: initialInferred,
         isLegacyDefault: isLegacyDefaultConfig(initialResolved.config),
+        isLegacyPassthrough: isLegacyPassthrough(initialResolved.config, initialResolved.folder),
         previews: assemblePromptBundle(initialResolved.config, {
-          inferredFromProbe: extractProbeRecommendation(view.messages),
+          inferredFromProbe: initialInferred,
+          folderContext: initialResolved.folder,
         }),
         assumptions: extractAssumptionsRegimeBoxes(view.messages),
         revision: state.revision,
@@ -452,6 +1254,10 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       let previewExpanded = false;
       let previewAgent: PluginAgentKind =
         view.phase === "practice" ? "practice" : view.phase === "probe" ? "prober" : "teacher";
+      let quickPathDraft = "";
+      let newTopicTitle = "";
+      let newTopicParentId = "";
+      let newTopicPath = "";
 
       // Header block
       const header = doc.createElement("div");
@@ -472,28 +1278,31 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       errorBanner.setAttribute("role", "alert");
       errorBanner.hidden = true;
 
-      // Selector card
+      // Folder / Course binding card
+      const folderCard = doc.createElement("section");
+      folderCard.className = "lh-dp-card lh-dp-stack-sm";
+      const folderHead = doc.createElement("div");
+      folderHead.className = "lh-dp-row-between";
+      const folderHeading = doc.createElement("span");
+      folderHeading.className = "lh-dp-section-label";
+      folderHeading.textContent = "Folder / Course Context";
+      const manageFoldersSlot = doc.createElement("span");
+      folderHead.append(folderHeading, manageFoldersSlot);
+      const folderSelectSlot = doc.createElement("div");
+      const folderMetaNote = doc.createElement("p");
+      folderMetaNote.className = "lh-dp-field-hint";
+      folderCard.append(folderHead, folderSelectSlot, folderMetaNote);
+
+      // Pedagogy selector card
       const selectorCard = doc.createElement("section");
       selectorCard.className = "lh-dp-card lh-dp-stack-sm";
+      const inheritanceNotice = doc.createElement("div");
+      inheritanceNotice.className = "lh-dp-inheritance-banner";
 
-      const makeField = (labelText: string) => {
-        const wrap = doc.createElement("div");
-        wrap.className = "lh-dp-field";
-        const label = doc.createElement("span");
-        label.className = "lh-dp-field-label";
-        label.textContent = labelText;
-        const slot = doc.createElement("div");
-        slot.className = "lh-dp-field-control";
-        const hint = doc.createElement("p");
-        hint.className = "lh-dp-field-hint";
-        wrap.append(label, slot, hint);
-        return { wrap, slot, hint };
-      };
-
-      const primaryField = makeField("Domain Profile");
-      const secondaryField = makeField("Secondary Blend");
-      const depthField = makeField("Target Depth (L2–L5)");
-      const familiarityField = makeField("Familiarity Entry");
+      const primaryField = makeField(doc, "Domain Profile");
+      const secondaryField = makeField(doc, "Secondary Blend");
+      const depthField = makeField(doc, "Target Depth (L2–L5)");
+      const familiarityField = makeField(doc, "Familiarity Entry");
 
       const actionRow = doc.createElement("div");
       actionRow.className = "lh-dp-action-row";
@@ -503,11 +1312,84 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       actionRow.append(clearOverrideSlot, applyInferredSlot, openSettingsSlot);
 
       selectorCard.append(
+        inheritanceNotice,
         primaryField.wrap,
         secondaryField.wrap,
         depthField.wrap,
         familiarityField.wrap,
         actionRow,
+      );
+
+      // Attached Paths quick card (shown when bound to a folder)
+      const pathsCard = doc.createElement("section");
+      pathsCard.className = "lh-dp-card lh-dp-stack-sm";
+      pathsCard.hidden = true;
+      const pathsHead = doc.createElement("div");
+      pathsHead.className = "lh-dp-row-between";
+      const pathsTitle = doc.createElement("span");
+      pathsTitle.className = "lh-dp-section-label";
+      pathsTitle.textContent = "Attached Course Materials";
+      const pathsCount = doc.createElement("span");
+      pathsCount.className = "lh-dp-mono-muted";
+      pathsHead.append(pathsTitle, pathsCount);
+      const panelPathList = doc.createElement("div");
+      panelPathList.className = "lh-dp-path-list";
+      const quickPathRow = doc.createElement("div");
+      quickPathRow.className = "lh-dp-inline-form";
+      const quickPathInputSlot = doc.createElement("div");
+      quickPathInputSlot.className = "lh-dp-grow";
+      const quickPathAddSlot = doc.createElement("span");
+      const quickPathBrowseSlot = doc.createElement("span");
+      quickPathRow.append(quickPathInputSlot, quickPathAddSlot, quickPathBrowseSlot);
+      pathsCard.append(pathsHead, panelPathList, quickPathRow);
+
+      // Syllabus Checklist card rendered with ctx.ui.mountTree (shown when bound to a folder)
+      const syllabusCard = doc.createElement("section");
+      syllabusCard.className = "lh-dp-card lh-dp-stack-sm";
+      syllabusCard.hidden = true;
+      const syllabusHead = doc.createElement("div");
+      syllabusHead.className = "lh-dp-row-between";
+      const syllabusTitle = doc.createElement("span");
+      syllabusTitle.className = "lh-dp-section-label";
+      syllabusTitle.textContent = "Syllabus Checklist";
+      const syllabusProgress = doc.createElement("span");
+      syllabusProgress.className = "lh-dp-mono-muted";
+      syllabusHead.append(syllabusTitle, syllabusProgress);
+
+      const treeEmptyNote = doc.createElement("p");
+      treeEmptyNote.className = "lh-dp-muted";
+      treeEmptyNote.textContent = "No syllabus topics yet. Add topics below to keep sessions aligned with your course sequence.";
+
+      // Caller-owned horizontal scroll container per docs/plugin-tree-contract.md.
+      const treeScroller = doc.createElement("div");
+      treeScroller.className = "lh-dp-tree-scroller";
+      const treeInner = doc.createElement("div");
+      treeInner.className = "lh-dp-tree-inner";
+      treeScroller.append(treeInner);
+
+      const selectedTopicNote = doc.createElement("div");
+      selectedTopicNote.className = "lh-dp-selected-topic";
+      selectedTopicNote.hidden = true;
+
+      const addTopicWrap = doc.createElement("div");
+      addTopicWrap.className = "lh-dp-add-topic lh-dp-stack-xs";
+      const addTopicTitleSlot = doc.createElement("div");
+      const addTopicMetaRow = doc.createElement("div");
+      addTopicMetaRow.className = "lh-dp-inline-form";
+      const addTopicParentSlot = doc.createElement("div");
+      addTopicParentSlot.className = "lh-dp-grow";
+      const addTopicPathSlot = doc.createElement("div");
+      addTopicPathSlot.className = "lh-dp-grow";
+      const addTopicBtnSlot = doc.createElement("span");
+      addTopicMetaRow.append(addTopicParentSlot, addTopicBtnSlot);
+      addTopicWrap.append(addTopicTitleSlot, addTopicPathSlot, addTopicMetaRow);
+
+      syllabusCard.append(
+        syllabusHead,
+        treeEmptyNote,
+        treeScroller,
+        selectedTopicNote,
+        addTopicWrap,
       );
 
       // Assumptions & Regime Box card
@@ -539,7 +1421,16 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       const disclosureSlot = doc.createElement("div");
       previewCard.append(disclosureSlot);
 
-      root.append(header, errorBanner, selectorCard, regimeCard, previewCard);
+      root.append(
+        header,
+        errorBanner,
+        folderCard,
+        selectorCard,
+        pathsCard,
+        syllabusCard,
+        regimeCard,
+        previewCard,
+      );
 
       const setError = (msg: string | null) => {
         errorBanner.hidden = !msg;
@@ -563,6 +1454,45 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
             ? "Phase: Practice"
             : "Phase: Teach";
       const phaseBadge = ctx.ui.mountBadge(phaseBadgeSlot, { text: phaseLabel }, { signal });
+
+      const manageFoldersBtn = ctx.ui.mountButton(
+        manageFoldersSlot,
+        {
+          label: "Manage",
+          variant: "ghost",
+          size: "xs",
+          onClick: () => ctx.app.openSettings(),
+        },
+        { signal },
+      );
+
+      const folderSelect = ctx.ui.mountSelect(
+        folderSelectSlot,
+        {
+          label: "Folder / Course context",
+          value: sessionData.folderId ?? "",
+          options: folderSelectOptions(state.folders),
+          disabled: saving,
+          async onChange(value) {
+            saving = true;
+            setError(null);
+            render();
+            try {
+              const accepted = await ctx.call<SessionPedagogySnapshot>("bind-session-folder", {
+                sessionId,
+                folderId: value || null,
+              });
+              if (!signal.aborted) sessionData = accepted;
+            } catch (error) {
+              if (!signal.aborted) setError(errorMessage(error));
+            } finally {
+              saving = false;
+              if (!signal.aborted) render();
+            }
+          },
+        },
+        { signal },
+      );
 
       const saveSessionPatch = async (patch: Partial<SessionPedagogyConfig>) => {
         saving = true;
@@ -647,7 +1577,7 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       const clearOverrideBtn = ctx.ui.mountButton(
         clearOverrideSlot,
         {
-          label: "Use workspace defaults",
+          label: sessionData.folder ? "Reset to folder default" : "Use workspace defaults",
           variant: "outline",
           size: "sm",
           disabled: !sessionData.hasOverride,
@@ -693,13 +1623,259 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       const openSettingsBtn = ctx.ui.mountButton(
         openSettingsSlot,
         {
-          label: "Defaults",
+          label: "Settings",
           variant: "ghost",
           size: "sm",
           onClick: () => ctx.app.openSettings(),
         },
         { signal },
       );
+
+      // Quick attached path controls
+      const quickPathInput = ctx.ui.mountInput(
+        quickPathInputSlot,
+        {
+          label: "Attach material path",
+          value: quickPathDraft,
+          placeholder: "/courses/risk/notes.md",
+          onChange(value) {
+            quickPathDraft = value;
+            quickPathInput.update({ value });
+          },
+        },
+        { signal },
+      );
+
+      const addPanelPath = async (rawPath: string) => {
+        const fid = sessionData.folderId;
+        if (!fid) return;
+        let clean: string;
+        try {
+          clean = normalizeAttachedPath(rawPath);
+        } catch (error) {
+          setError(errorMessage(error));
+          return;
+        }
+        saving = true;
+        setError(null);
+        render();
+        try {
+          const accepted = await ctx.call<PluginStateSnapshot>("add-folder-path", {
+            folderId: fid,
+            path: clean,
+          });
+          quickPathDraft = "";
+          applyState(accepted);
+          await reloadSession();
+        } catch (error) {
+          if (!signal.aborted) setError(errorMessage(error));
+        } finally {
+          saving = false;
+          if (!signal.aborted) render();
+        }
+      };
+
+      const quickPathAddBtn = ctx.ui.mountButton(
+        quickPathAddSlot,
+        {
+          label: "Add",
+          variant: "outline",
+          size: "sm",
+          onClick: () => addPanelPath(quickPathDraft),
+        },
+        { signal },
+      );
+
+      const desktopPicker = getDesktopFolderPicker();
+      let quickPathBrowseBtn: PluginWidgetHandle<PluginButtonProps> | undefined;
+      if (desktopPicker) {
+        quickPathBrowseBtn = ctx.ui.mountButton(
+          quickPathBrowseSlot,
+          {
+            label: "Browse",
+            variant: "ghost",
+            size: "sm",
+            async onClick() {
+              const picked = await desktopPicker();
+              if (signal.aborted || !picked) return;
+              await addPanelPath(picked);
+            },
+          },
+          { signal },
+        );
+      } else {
+        quickPathBrowseSlot.hidden = true;
+      }
+
+      // Syllabus tree controller + host mountTree widget
+      const treeController = new SyllabusTreeController({
+        async onCycleStatus(itemId) {
+          const fid = sessionData.folderId;
+          if (!fid || saving) return;
+          saving = true;
+          setError(null);
+          render();
+          try {
+            const accepted = await ctx.call<PluginStateSnapshot>("cycle-syllabus-item-status", {
+              folderId: fid,
+              itemId,
+            });
+            applyState(accepted);
+            await reloadSession();
+          } catch (error) {
+            if (!signal.aborted) setError(errorMessage(error));
+          } finally {
+            saving = false;
+            if (!signal.aborted) render();
+          }
+        },
+        async onRemove(itemId) {
+          const fid = sessionData.folderId;
+          if (!fid || saving) return;
+          saving = true;
+          setError(null);
+          render();
+          try {
+            const accepted = await ctx.call<PluginStateSnapshot>("remove-syllabus-item", {
+              folderId: fid,
+              itemId,
+            });
+            applyState(accepted);
+            await reloadSession();
+          } catch (error) {
+            if (!signal.aborted) setError(errorMessage(error));
+          } finally {
+            saving = false;
+            if (!signal.aborted) render();
+          }
+        },
+        onSelect() {
+          renderSelectedTopic();
+        },
+        onExpandChange() {
+          updateSyllabusTree();
+        },
+      });
+
+      const syllabusTreeHandle: PluginWidgetHandle<PluginTreeProps> | undefined =
+        typeof ctx.ui.mountTree === "function"
+          ? ctx.ui.mountTree(
+              treeInner,
+              treeController.buildTreeProps(sessionData.folder?.syllabusChecklist ?? [], saving),
+              { signal },
+            )
+          : undefined;
+
+      const addTopicTitleInput = ctx.ui.mountInput(
+        addTopicTitleSlot,
+        {
+          label: "New syllabus topic title",
+          value: newTopicTitle,
+          placeholder: "Add topic (e.g., Duration & Convexity)",
+          onChange(value) {
+            newTopicTitle = value;
+            addTopicTitleInput.update({ value });
+          },
+        },
+        { signal },
+      );
+
+      const addTopicPathInput = ctx.ui.mountInput(
+        addTopicPathSlot,
+        {
+          label: "Optional topic file path",
+          value: newTopicPath,
+          placeholder: "Optional bound path (e.g., /courses/risk/ch04.pdf)",
+          onChange(value) {
+            newTopicPath = value;
+            addTopicPathInput.update({ value });
+          },
+        },
+        { signal },
+      );
+
+      const addTopicParentSelect = ctx.ui.mountSelect(
+        addTopicParentSlot,
+        {
+          label: "Parent syllabus topic",
+          value: newTopicParentId,
+          options: parentTopicOptions(sessionData.folder?.syllabusChecklist ?? []),
+          onChange(value) {
+            newTopicParentId = value;
+            addTopicParentSelect.update({ value });
+          },
+        },
+        { signal },
+      );
+
+      const addTopicBtn = ctx.ui.mountButton(
+        addTopicBtnSlot,
+        {
+          label: "Add topic",
+          variant: "outline",
+          size: "sm",
+          async onClick() {
+            const fid = sessionData.folderId;
+            if (!fid || !sessionData.folder) return;
+            const title = newTopicTitle.trim();
+            if (!title) {
+              setError("Topic title is required.");
+              return;
+            }
+            const attachedPaths: string[] = [];
+            if (newTopicPath.trim()) {
+              try {
+                attachedPaths.push(normalizeAttachedPath(newTopicPath));
+              } catch (error) {
+                setError(errorMessage(error));
+                return;
+              }
+            }
+            const id = slugifyEntityId(
+              title,
+              sessionData.folder.syllabusChecklist.map((item) => item.id),
+              "topic",
+            );
+            saving = true;
+            setError(null);
+            render();
+            try {
+              const accepted = await ctx.call<PluginStateSnapshot>("upsert-syllabus-item", {
+                folderId: fid,
+                item: {
+                  id,
+                  title,
+                  ...(newTopicParentId ? { parentId: newTopicParentId } : {}),
+                  attachedPaths,
+                  status: "queued",
+                },
+              });
+              newTopicTitle = "";
+              newTopicPath = "";
+              newTopicParentId = "";
+              applyState(accepted);
+              await reloadSession();
+            } catch (error) {
+              if (!signal.aborted) setError(errorMessage(error));
+            } finally {
+              saving = false;
+              if (!signal.aborted) render();
+            }
+          },
+        },
+        { signal },
+      );
+
+      const panelPathDisposers: (() => void)[] = [];
+      const clearPanelPathDisposers = () => {
+        panelPathDisposers.splice(0).forEach((fn) => {
+          try {
+            fn();
+          } catch {
+            // Ignore stale cleanup.
+          }
+        });
+      };
 
       let regimeMarkdownHandle: PluginWidgetHandle<PluginMarkdownProps> | undefined;
       let previewTabsInDisclosure: PluginWidgetHandle<PluginSelectProps> | undefined;
@@ -759,6 +1935,98 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         { signal },
       );
 
+      function renderSelectedTopic(): void {
+        const folder = sessionData.folder;
+        const selectedId = treeController.getSelectedId();
+        if (!folder || !selectedId) {
+          selectedTopicNote.hidden = true;
+          selectedTopicNote.textContent = "";
+          return;
+        }
+        const topic = folder.syllabusChecklist.find((item) => item.id === selectedId);
+        if (!topic) {
+          selectedTopicNote.hidden = true;
+          selectedTopicNote.textContent = "";
+          return;
+        }
+        const parts = [`Selected: ${topic.title} [${topic.status}]`];
+        if (topic.attachedPaths.length > 0) {
+          parts.push(`Paths: ${topic.attachedPaths.join(", ")}`);
+        }
+        if (topic.notes) {
+          parts.push(`Notes: ${topic.notes}`);
+        }
+        selectedTopicNote.hidden = false;
+        selectedTopicNote.textContent = parts.join(" · ");
+      }
+
+      function updateSyllabusTree(): void {
+        const items = sessionData.folder?.syllabusChecklist ?? [];
+        syllabusTreeHandle?.update(treeController.buildTreeProps(items, saving));
+        treeEmptyNote.hidden = items.length > 0;
+        treeScroller.hidden = items.length === 0;
+        renderSelectedTopic();
+      }
+
+      function renderPanelPaths(): void {
+        clearPanelPathDisposers();
+        panelPathList.replaceChildren();
+        const folder = sessionData.folder;
+        if (!folder) return;
+
+        pathsCount.textContent = `${folder.attachedPaths.length} bound`;
+        if (folder.attachedPaths.length === 0) {
+          const empty = doc.createElement("p");
+          empty.className = "lh-dp-muted";
+          empty.textContent = "No files or folders bound yet.";
+          panelPathList.append(empty);
+          return;
+        }
+
+        for (const filePath of folder.attachedPaths) {
+          const row = doc.createElement("div");
+          row.className = "lh-dp-path-row";
+          const labelEl = doc.createElement("span");
+          labelEl.className = "lh-dp-path-text";
+          labelEl.textContent = pathBasename(filePath);
+          labelEl.title = filePath;
+          const rmSlot = doc.createElement("span");
+          row.append(labelEl, rmSlot);
+          panelPathList.append(row);
+
+          const rmBtn = ctx.ui.mountButton(
+            rmSlot,
+            {
+              label: "Remove",
+              variant: "ghost",
+              size: "xs",
+              disabled: saving,
+              async onClick() {
+                if (!sessionData.folderId) return;
+                saving = true;
+                setError(null);
+                render();
+                try {
+                  const accepted = await ctx.call<PluginStateSnapshot>("remove-folder-path", {
+                    folderId: sessionData.folderId,
+                    path: filePath,
+                  });
+                  applyState(accepted);
+                  await reloadSession();
+                } catch (error) {
+                  if (!signal.aborted) setError(errorMessage(error));
+                } finally {
+                  saving = false;
+                  if (!signal.aborted) render();
+                }
+              },
+            },
+            { signal },
+          );
+          panelPathDisposers.push(() => rmBtn.dispose());
+        }
+      }
+
       function renderAssumptionsBox(entries: readonly AssumptionsRegimeEntry[]): void {
         regimeMarkdownHandle?.dispose();
         regimeMarkdownHandle = undefined;
@@ -793,18 +2061,70 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       function render(): void {
         if (signal.aborted) return;
         const cfg = sessionData.effective;
+        const folder = sessionData.folder;
         const inferred = sessionData.inferredFromProbe;
         const visualProfile = effectiveVisualProfile(cfg, inferred);
         const visualMeta = PROFILE_META[visualProfile];
 
         profileBadge.update({
           text: formatCompactPillLabel(cfg, inferred),
-          color: sessionData.isLegacyDefault ? undefined : visualMeta.badgeColor,
+          color: sessionData.isLegacyPassthrough ? undefined : visualMeta.badgeColor,
         });
+
+        const scopeText =
+          sessionData.pedagogySource === "session"
+            ? folder
+              ? `Session override · ${folder.name}`
+              : "Session override"
+            : sessionData.pedagogySource === "folder" && folder
+              ? `Inherited: ${folder.name}`
+              : "Workspace default";
         scopeBadge.update({
-          text: sessionData.hasOverride ? "Session override" : "Workspace default",
-          color: sessionData.hasOverride ? "#d98a2b" : undefined,
+          text: scopeText,
+          color:
+            sessionData.pedagogySource === "session"
+              ? "#d98a2b"
+              : sessionData.pedagogySource === "folder"
+                ? "#5294d6"
+                : undefined,
         });
+
+        // Folder binding card
+        folderSelect.update({
+          value: sessionData.folderId ?? "",
+          options: folderSelectOptions(state.folders),
+          disabled: saving,
+        });
+        if (folder) {
+          const sourceLabel =
+            sessionData.bindingSource === "host"
+              ? "Auto-bound from host sidebar folder"
+              : "Bound course folder";
+          const instrHint = folder.instructions.trim()
+            ? ` · ${folder.instructions.trim().slice(0, 90)}${folder.instructions.trim().length > 90 ? "…" : ""}`
+            : "";
+          folderMetaNote.textContent = `${sourceLabel}${instrHint}`;
+        } else {
+          folderMetaNote.textContent =
+            Object.keys(state.folders).length === 0
+              ? "No folders configured yet. Click Manage to create a Folder Context."
+              : "Session only — select a folder to inherit course instructions, attached paths, pedagogy, and syllabus progress.";
+        }
+
+        // Pedagogy inheritance indicator
+        if (sessionData.pedagogySource === "folder" && folder) {
+          inheritanceNotice.textContent = `Inherited from ${folder.name}`;
+          inheritanceNotice.dataset.mode = "folder";
+        } else if (sessionData.pedagogySource === "session" && folder) {
+          inheritanceNotice.textContent = `Session Override (overriding ${folder.name})`;
+          inheritanceNotice.dataset.mode = "override";
+        } else if (sessionData.pedagogySource === "session") {
+          inheritanceNotice.textContent = "Session Override (overriding workspace defaults)";
+          inheritanceNotice.dataset.mode = "override";
+        } else {
+          inheritanceNotice.textContent = "Inherited from Workspace Defaults";
+          inheritanceNotice.dataset.mode = "default";
+        }
 
         primarySelect.update({
           value: cfg.primaryProfile,
@@ -837,7 +2157,10 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         familiarityField.hint.textContent = FAMILIARITY_META[cfg.familiarityHint].description;
 
         clearOverrideSlot.hidden = !sessionData.hasOverride;
-        clearOverrideBtn.update({ disabled: saving || !sessionData.hasOverride });
+        clearOverrideBtn.update({
+          label: folder ? "Reset to folder default" : "Use workspace defaults",
+          disabled: saving || !sessionData.hasOverride,
+        });
 
         const canPinInferred = cfg.primaryProfile === "auto" && inferred !== null;
         applyInferredSlot.hidden = !canPinInferred;
@@ -847,6 +2170,35 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
             ? `Pin ${PROFILE_META[inferred.primaryProfile].shortLabel}`
             : "Pin inferred profile",
         });
+
+        // Attached Materials & Syllabus Checklist cards (when bound to a folder)
+        pathsCard.hidden = !folder;
+        syllabusCard.hidden = !folder;
+        if (folder) {
+          quickPathInput.update({ value: quickPathDraft, disabled: saving });
+          quickPathAddBtn.update({ disabled: saving });
+          quickPathBrowseBtn?.update({ disabled: saving });
+          renderPanelPaths();
+
+          syllabusProgress.textContent = summarizeSyllabus(folder.syllabusChecklist);
+          if (
+            newTopicParentId &&
+            !folder.syllabusChecklist.some((item) => item.id === newTopicParentId)
+          ) {
+            newTopicParentId = "";
+          }
+          addTopicTitleInput.update({ value: newTopicTitle, disabled: saving });
+          addTopicPathInput.update({ value: newTopicPath, disabled: saving });
+          addTopicParentSelect.update({
+            value: newTopicParentId,
+            options: parentTopicOptions(folder.syllabusChecklist),
+            disabled: saving,
+          });
+          addTopicBtn.update({ disabled: saving });
+          updateSyllabusTree();
+        } else {
+          clearPanelPathDisposers();
+        }
 
         regimeMeta.textContent =
           sessionData.assumptions.length > 0
@@ -920,9 +2272,12 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
       return () => {
         stateListeners.delete(onGlobalState);
         transcriptListeners.delete(onTranscriptUpdate);
+        clearPanelPathDisposers();
         profileBadge.dispose();
         scopeBadge.dispose();
         phaseBadge.dispose();
+        manageFoldersBtn.dispose();
+        folderSelect.dispose();
         primarySelect.dispose();
         secondarySelect.dispose();
         depthControl.dispose();
@@ -930,6 +2285,15 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
         clearOverrideBtn.dispose();
         applyInferredBtn.dispose();
         openSettingsBtn.dispose();
+        quickPathInput.dispose();
+        quickPathAddBtn.dispose();
+        quickPathBrowseBtn?.dispose();
+        syllabusTreeHandle?.dispose();
+        treeController.dispose();
+        addTopicTitleInput.dispose();
+        addTopicPathInput.dispose();
+        addTopicParentSelect.dispose();
+        addTopicBtn.dispose();
         regimeMarkdownHandle?.dispose();
         previewDisclosure.dispose();
         root.remove();
@@ -952,21 +2316,21 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
     },
   });
 
-  // Compact live status pill in the session top bar (with graceful placeAction fallback).
+  // Compact live status pill in the session top bar (strictly within the 192px LearnHarness width cap).
   let unregisterTopBar: () => void;
   if (typeof ctx.registerTopBarItem === "function") {
     unregisterTopBar = ctx.registerTopBarItem({
       id: "pedagogy-pill",
       label: "Domain Pedagogy",
       sessions: [...SESSIONS],
-      width: 164,
+      width: 192,
       mount(slot, { signal, surfaceTarget, readContext }) {
         if (signal.aborted) return;
         const doc = slot.ownerDocument;
         const button = doc.createElement("button");
         button.type = "button";
         button.className = "lh-dp-topbar-pill";
-        button.title = "Open Domain Pedagogy & Assumptions panel (Alt+P)";
+        button.title = "Open Domain Pedagogy & Folder Context panel (Alt+P)";
 
         const dot = doc.createElement("span");
         dot.className = "lh-dp-dot";
@@ -982,47 +2346,59 @@ export async function activate(ctx: PluginFrontendContext): Promise<() => void> 
           initialCtx && initialCtx.surface === "session"
             ? extractProbeRecommendation(initialCtx.view.messages)
             : null;
+        let hostResolvedFolder: FolderContextConfig | null = null;
 
         const updatePill = () => {
           if (signal.aborted) return;
-          const { config, hasOverride } = resolveSessionConfig(state, sessionId);
+          const resolved = resolveSessionContext(state, sessionId);
+          const effectiveFolder = resolved.folder ?? hostResolvedFolder;
+          const config =
+            resolved.hasOverride
+              ? resolved.config
+              : effectiveFolder
+                ? effectiveFolder.pedagogy
+                : resolved.config;
           const visual = effectiveVisualProfile(config, inferred);
-          const legacy = isLegacyDefaultConfig(config);
-          text.textContent = formatCompactPillLabel(config, inferred);
-          dot.style.backgroundColor = legacy ? "var(--muted-foreground)" : PROFILE_META[visual].badgeColor;
-          button.dataset.customized = hasOverride || !legacy ? "true" : "false";
-          button.setAttribute(
-            "aria-label",
-            `Domain Pedagogy: ${PROFILE_META[visual].label}, depth ${config.targetDepth}${hasOverride ? " (session override)" : ""}`,
-          );
+          const passthrough = isLegacyPassthrough(config, effectiveFolder);
+          text.textContent = formatCompactPillLabel(config, inferred, effectiveFolder?.name);
+          dot.style.backgroundColor = passthrough
+            ? "var(--muted-foreground)"
+            : PROFILE_META[visual].badgeColor;
+          button.dataset.customized = resolved.hasOverride || !passthrough ? "true" : "false";
+          const folderDesc = effectiveFolder ? `Folder ${effectiveFolder.name} · ` : "";
+          const scopeDesc = resolved.hasOverride
+            ? " (session override)"
+            : effectiveFolder
+              ? " (folder default)"
+              : "";
+          const fullSummary = `${folderDesc}Domain Pedagogy: ${PROFILE_META[visual].label}, depth ${config.targetDepth}${scopeDesc}`;
+          button.title = `${fullSummary} (Alt+P)`;
+          button.setAttribute("aria-label", fullSummary);
         };
 
         button.onclick = () => {
           sidePanel.open(surfaceTarget);
         };
 
-        updatePill();
-        if (sessionId) {
+        const syncFromSessionRpc = () => {
+          if (!sessionId) return;
           void ctx
             .call<SessionPedagogySnapshot>("get-session-state", { sessionId })
             .then((snap) => {
               if (signal.aborted) return;
               inferred = snap.inferredFromProbe;
+              hostResolvedFolder = snap.bindingSource === "host" ? snap.folder : null;
               updatePill();
             })
             .catch(() => {});
-        }
+        };
+
+        updatePill();
+        syncFromSessionRpc();
 
         const onTranscriptUpdate = (updatedId: string) => {
           if (!sessionId || updatedId !== sessionId) return;
-          void ctx
-            .call<SessionPedagogySnapshot>("get-session-state", { sessionId })
-            .then((snap) => {
-              if (signal.aborted) return;
-              inferred = snap.inferredFromProbe;
-              updatePill();
-            })
-            .catch(() => {});
+          syncFromSessionRpc();
         };
 
         stateListeners.add(updatePill);

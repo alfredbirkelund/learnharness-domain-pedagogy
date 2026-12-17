@@ -4,22 +4,30 @@ import {
   FAMILIARITY_META,
   PROFILE_META,
   isLegacyDefaultConfig,
+  isLegacyPassthrough,
   type ConcreteDomainProfile,
   type DomainPedagogyProfile,
   type FamiliarityHint,
+  type FolderContextConfig,
   type InferredProfileRecommendation,
   type PedagogyPromptBundle,
   type SessionPedagogyConfig,
+  type SyllabusItem,
   type TargetDepth,
 } from "./contract.ts";
 
 export interface PromptAssemblyOptions {
-  /** Include explicit instructions even for the legacy default (axiomatic / L4 / auto).
+  /** Include explicit instructions even for the legacy default (axiomatic / L4 / auto) without a folder.
    * Runtime registration leaves this false so untouched defaults keep exact native behavior. */
   includeLegacyDefault?: boolean;
   /** Profile inferred by the Prober inside probe_done when primaryProfile === "auto". */
   inferredFromProbe?: InferredProfileRecommendation | null;
+  /** Optional bound Folder Context (Claude-Projects-style course instructions, materials, syllabus). */
+  folderContext?: FolderContextConfig | null;
 }
+
+const MAX_QUEUED_IN_PROMPT = 15;
+const MAX_DONE_IN_PROMPT = 12;
 
 const FAMILIARITY_PROBER_DIRECTIVES: Readonly<Record<FamiliarityHint, string>> = Object.freeze({
   auto: [
@@ -210,6 +218,7 @@ function autoTeacherOrPracticeBlock(role: "teacher" | "practice"): string {
 function describeConfigHeader(
   config: SessionPedagogyConfig,
   inferred?: InferredProfileRecommendation | null,
+  folder?: FolderContextConfig | null,
 ): string {
   const parts = [`primary=${config.primaryProfile}`];
   if (config.primaryProfile === "auto" && inferred) {
@@ -225,20 +234,155 @@ function describeConfigHeader(
   }
   parts.push(`depth=${config.targetDepth} (${DEPTH_META[config.targetDepth].label})`);
   parts.push(`familiarity=${config.familiarityHint} (${FAMILIARITY_META[config.familiarityHint].shortLabel})`);
+  if (folder) {
+    parts.push(`folder=${folder.name} (${folder.folderId})`);
+  }
   return parts.join(" | ");
+}
+
+/** Collect folder attachedPaths + any active syllabus items' attachedPaths, deduplicated in stable order. */
+export function collectDedupedMaterialPaths(folder: FolderContextConfig): string[] {
+  const seen = new Set<string>();
+  const paths: string[] = [];
+  const push = (p: string) => {
+    if (!seen.has(p)) {
+      seen.add(p);
+      paths.push(p);
+    }
+  };
+  for (const p of folder.attachedPaths) push(p);
+  for (const item of folder.syllabusChecklist) {
+    if (item.status === "active") {
+      for (const p of item.attachedPaths) push(p);
+    }
+  }
+  return paths;
+}
+
+function formatTopicLabel(item: SyllabusItem, byId: ReadonlyMap<string, SyllabusItem>): string {
+  const chain: string[] = [item.title];
+  let cursor = item.parentId;
+  const seen = new Set<string>([item.id]);
+  while (cursor && !seen.has(cursor)) {
+    seen.add(cursor);
+    const parent = byId.get(cursor);
+    if (!parent) break;
+    chain.unshift(parent.title);
+    cursor = parent.parentId;
+  }
+  return chain.join(" > ");
+}
+
+function assembleFolderContextSection(
+  folder: FolderContextConfig,
+  agent: PluginAgentKind,
+): string {
+  const roleGuidance =
+    agent === "prober"
+      ? "Scope your diagnostic strands and prerequisite checks to this folder's course instructions, attached materials, and active syllabus topics."
+      : agent === "practice"
+        ? "Draw practice setups, notation conventions, and edge-case traps from this folder's course instructions, attached materials, and active syllabus topics."
+        : "Align explanations, notation, derivations, and examples with this folder's course instructions, attached materials, and active syllabus topics.";
+
+  const lines: string[] = [
+    "",
+    `### Folder Context: ${folder.name} (\`${folder.folderId}\`)`,
+    roleGuidance,
+  ];
+
+  const customInstructions = folder.instructions.trim();
+  if (customInstructions.length > 0) {
+    lines.push("", "#### Custom Course Instructions", customInstructions);
+  }
+
+  const dedupedPaths = collectDedupedMaterialPaths(folder);
+  if (dedupedPaths.length > 0) {
+    lines.push(
+      "",
+      "#### Attached Course Materials",
+      "The following local files and directories are bound to this course folder (including any paths bound to active syllabus topics). Inspect relevant files on demand rather than guessing from memory:",
+      ...dedupedPaths.map((p) => `- \`${p}\``),
+      "",
+      "**Inspect materials using LearnHarness's built-in read-only tools:**",
+      "- Use `ls`, `find`, and `grep` to explore bound directories and locate relevant notes, syllabi, or problem sets.",
+      "- Use `read` to read text files (Markdown, code, CSV, plain text; use `offset`/`limit` for large files) and images.",
+      "- Use `pdf` (with `path` and a specific `question`) to inspect `.pdf` files via LearnHarness's background PDF reader (page-cited extraction plus visual reading for equations and diagrams).",
+      "- Respect LearnHarness's File access settings (`Settings → Agent → Tools`); if access is restricted, use `ls` without a path to check allowed roots.",
+    );
+  }
+
+  if (folder.syllabusChecklist.length > 0) {
+    const byId = new Map<string, SyllabusItem>(
+      folder.syllabusChecklist.map((item) => [item.id, item]),
+    );
+    const activeItems = folder.syllabusChecklist.filter((item) => item.status === "active");
+    const queuedItems = folder.syllabusChecklist.filter((item) => item.status === "queued");
+    const doneItems = folder.syllabusChecklist.filter((item) => item.status === "done");
+
+    lines.push(
+      "",
+      "#### Syllabus Progress",
+      `Progress: ${doneItems.length}/${folder.syllabusChecklist.length} done · ${activeItems.length} active · ${queuedItems.length} queued.`,
+    );
+
+    if (activeItems.length > 0) {
+      lines.push("**Active topic(s) (current focus):**");
+      for (const item of activeItems) {
+        const label = formatTopicLabel(item, byId);
+        const details: string[] = [];
+        if (item.attachedPaths.length > 0) {
+          details.push(`paths: ${item.attachedPaths.map((p) => `\`${p}\``).join(", ")}`);
+        }
+        if (item.notes) {
+          details.push(`notes: ${item.notes}`);
+        }
+        lines.push(details.length > 0 ? `- **${label}** (${details.join(" | ")})` : `- **${label}**`);
+      }
+    }
+
+    if (queuedItems.length > 0) {
+      lines.push("**Upcoming (queued) topics:**");
+      const visibleQueued = queuedItems.slice(0, MAX_QUEUED_IN_PROMPT);
+      for (const item of visibleQueued) {
+        const label = formatTopicLabel(item, byId);
+        lines.push(
+          item.attachedPaths.length > 0
+            ? `- ${label} (${item.attachedPaths.map((p) => `\`${p}\``).join(", ")})`
+            : `- ${label}`,
+        );
+      }
+      if (queuedItems.length > visibleQueued.length) {
+        lines.push(`- *…and ${queuedItems.length - visibleQueued.length} more queued topic(s).*`);
+      }
+    }
+
+    if (doneItems.length > 0) {
+      const visibleDone = doneItems
+        .slice(0, MAX_DONE_IN_PROMPT)
+        .map((item) => formatTopicLabel(item, byId));
+      const overflow =
+        doneItems.length > visibleDone.length
+          ? ` (+${doneItems.length - visibleDone.length} more)`
+          : "";
+      lines.push(`**Completed (${doneItems.length}):** ${visibleDone.join("; ")}${overflow}.`);
+    }
+  }
+
+  return lines.join("\n");
 }
 
 export function assembleProberInstructions(
   config: SessionPedagogyConfig,
   options?: PromptAssemblyOptions,
 ): string | null {
-  if (isLegacyDefaultConfig(config) && !options?.includeLegacyDefault) {
+  const folder = options?.folderContext ?? null;
+  if (isLegacyPassthrough(config, folder) && !options?.includeLegacyDefault) {
     return null;
   }
 
   const sections: string[] = [
     "## Domain Pedagogy Calibration (Prober)",
-    `Active configuration: ${describeConfigHeader(config)}`,
+    `Active configuration: ${describeConfigHeader(config, null, folder)}`,
     "",
     "### Familiarity & Material Scope",
     FAMILIARITY_PROBER_DIRECTIVES[config.familiarityHint],
@@ -295,6 +439,10 @@ export function assembleProberInstructions(
     }
   }
 
+  if (folder) {
+    sections.push(assembleFolderContextSection(folder, "prober"));
+  }
+
   return sections.join("\n");
 }
 
@@ -302,7 +450,8 @@ export function assembleTeacherInstructions(
   config: SessionPedagogyConfig,
   options?: PromptAssemblyOptions,
 ): string | null {
-  if (isLegacyDefaultConfig(config) && !options?.includeLegacyDefault) {
+  const folder = options?.folderContext ?? null;
+  if (isLegacyPassthrough(config, folder) && !options?.includeLegacyDefault) {
     return null;
   }
 
@@ -316,7 +465,7 @@ export function assembleTeacherInstructions(
 
   const sections: string[] = [
     "## Domain Pedagogy Profile & Depth (Teacher)",
-    `Active configuration: ${describeConfigHeader(config, inferred)}`,
+    `Active configuration: ${describeConfigHeader(config, inferred, folder)}`,
     "",
   ];
 
@@ -348,6 +497,10 @@ export function assembleTeacherInstructions(
     `- **Familiarity pacing (\`${config.familiarityHint}\`):** ${FAMILIARITY_TEACHER_HINT[config.familiarityHint]}`,
   );
 
+  if (folder) {
+    sections.push(assembleFolderContextSection(folder, "teacher"));
+  }
+
   return sections.join("\n");
 }
 
@@ -355,7 +508,8 @@ export function assemblePracticeInstructions(
   config: SessionPedagogyConfig,
   options?: PromptAssemblyOptions,
 ): string | null {
-  if (isLegacyDefaultConfig(config) && !options?.includeLegacyDefault) {
+  const folder = options?.folderContext ?? null;
+  if (isLegacyPassthrough(config, folder) && !options?.includeLegacyDefault) {
     return null;
   }
 
@@ -369,7 +523,7 @@ export function assemblePracticeInstructions(
 
   const sections: string[] = [
     "## Domain Pedagogy Profile & Depth (Practice)",
-    `Active configuration: ${describeConfigHeader(config, inferred)}`,
+    `Active configuration: ${describeConfigHeader(config, inferred, folder)}`,
     "",
   ];
 
@@ -401,6 +555,10 @@ export function assemblePracticeInstructions(
     `- **Starting familiarity (\`${config.familiarityHint}\`):** ${FAMILIARITY_TEACHER_HINT[config.familiarityHint]}`,
   );
 
+  if (folder) {
+    sections.push(assembleFolderContextSection(folder, "practice"));
+  }
+
   return sections.join("\n");
 }
 
@@ -423,8 +581,10 @@ export function assemblePromptBundle(
   config: SessionPedagogyConfig,
   options?: PromptAssemblyOptions,
 ): PedagogyPromptBundle {
+  const folder = options?.folderContext ?? null;
   return {
     isLegacyDefault: isLegacyDefaultConfig(config),
+    isLegacyPassthrough: isLegacyPassthrough(config, folder),
     prober: assembleProberInstructions(config, options),
     teacher: assembleTeacherInstructions(config, options),
     practice: assemblePracticeInstructions(config, options),

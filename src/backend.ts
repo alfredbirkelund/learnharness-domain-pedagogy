@@ -1,14 +1,29 @@
 import type { PluginAgentKind, PluginBackendContext } from "learnharness-plugin-api";
 import {
   DEFAULT_PEDAGOGY_CONFIG,
+  MAX_FOLDERS,
+  MAX_FOLDER_PATHS,
+  MAX_SESSIONS,
+  MAX_SYLLABUS_ITEMS,
   cloneConfig,
+  cloneFolderContext,
   cloneStoredState,
   configsEqual,
   isLegacyDefaultConfig,
+  isLegacyPassthrough,
+  isSyllabusItemStatus,
+  isValidFolderId,
   isValidSessionId,
+  isValidSyllabusItemId,
+  nextSyllabusStatus,
+  normalizeAttachedPath,
+  parseFolderContextConfig,
   parsePedagogyConfig,
-  resolveSessionConfig,
+  parseSyllabusChecklist,
+  parseSyllabusItem,
+  resolveSessionContext,
   type AssumptionsRegimeEntry,
+  type FolderContextConfig,
   type InferredProfileRecommendation,
   type PedagogyPromptBundle,
   type PluginStateSnapshot,
@@ -16,6 +31,7 @@ import {
   type SessionPedagogySnapshot,
   type StoredPedagogyState,
 } from "./contract.ts";
+import { detectHostFolderApi, discoverHostSessionFolderId } from "./host-folders.ts";
 import { assemblePromptBundle } from "./prompts.ts";
 import { readStoredState, writeStoredStateAtomic } from "./storage.ts";
 import { extractAssumptionsRegimeBoxes, extractProbeRecommendation } from "./transcript.ts";
@@ -24,7 +40,7 @@ type BackendContext = Pick<
   PluginBackendContext,
   "dataDirectory" | "signal" | "handle" | "registerInstructions" | "events"
 > & {
-  learning?: Pick<PluginBackendContext["learning"], "getSession">;
+  learning?: Partial<PluginBackendContext["learning"]>;
 };
 
 function requireObject(input: unknown, message: string): Record<string, unknown> {
@@ -40,6 +56,19 @@ function requireSessionIdArg(input: unknown): string {
     throw new Error("Expected a valid sessionId.");
   }
   return record.sessionId;
+}
+
+function requireExistingFolderId(
+  state: StoredPedagogyState,
+  folderId: unknown,
+): string {
+  if (!isValidFolderId(folderId)) {
+    throw new Error("Expected a valid folderId.");
+  }
+  if (!Object.hasOwn(state.folders, folderId)) {
+    throw new Error(`Unknown folderId: ${folderId}`);
+  }
+  return folderId;
 }
 
 export function activate(ctx: BackendContext): () => void {
@@ -67,6 +96,10 @@ export function activate(ctx: BackendContext): () => void {
     return state.revision + 1;
   }
 
+  function nowIso(): string {
+    return new Date().toISOString();
+  }
+
   function inspectSessionTranscript(sessionId: string | null): {
     inferredFromProbe: InferredProfileRecommendation | null;
     assumptions: AssumptionsRegimeEntry[];
@@ -88,6 +121,11 @@ export function activate(ctx: BackendContext): () => void {
     }
   }
 
+  function resolveForSession(sessionId: string | null) {
+    const hostFolderId = discoverHostSessionFolderId(ctx.learning, sessionId);
+    return resolveSessionContext(state, sessionId, hostFolderId);
+  }
+
   function clearInstructions(): void {
     instructionDisposers.splice(0).forEach((dispose) => {
       try {
@@ -101,12 +139,15 @@ export function activate(ctx: BackendContext): () => void {
 
   function syncInstructions(sessionId?: string | null): PedagogyPromptBundle {
     const targetId = sessionId !== undefined ? sessionId : activeSessionId;
-    const { config } = resolveSessionConfig(state, targetId);
+    const resolved = resolveForSession(targetId);
     const { inferredFromProbe } =
-      config.primaryProfile === "auto" && targetId
+      resolved.config.primaryProfile === "auto" && targetId
         ? inspectSessionTranscript(targetId)
         : { inferredFromProbe: null };
-    const bundle = assemblePromptBundle(config, { inferredFromProbe });
+    const bundle = assemblePromptBundle(resolved.config, {
+      inferredFromProbe,
+      folderContext: resolved.folder,
+    });
 
     if (disposed || ctx.signal.aborted) {
       return bundle;
@@ -142,26 +183,40 @@ export function activate(ctx: BackendContext): () => void {
 
   function stateSnapshot(): PluginStateSnapshot {
     const copy = cloneStoredState(state);
+    const hostInfo = detectHostFolderApi(ctx.learning);
     return {
       version: copy.version,
       revision: copy.revision,
       defaults: copy.defaults,
       sessions: copy.sessions,
+      folders: copy.folders,
+      sessionFolders: copy.sessionFolders,
+      hostFolders: hostInfo.folders,
+      hostFolderApiSupported: hostInfo.supported,
       activeSessionId,
     };
   }
 
   function sessionSnapshot(sessionId: string): SessionPedagogySnapshot {
-    const { config, hasOverride } = resolveSessionConfig(state, sessionId);
+    const resolved = resolveForSession(sessionId);
     const { inferredFromProbe, assumptions } = inspectSessionTranscript(sessionId);
-    const previews = assemblePromptBundle(config, { inferredFromProbe });
+    const previews = assemblePromptBundle(resolved.config, {
+      inferredFromProbe,
+      folderContext: resolved.folder,
+    });
     return {
       sessionId,
-      effective: config,
-      hasOverride,
+      effective: resolved.config,
+      pedagogySource: resolved.pedagogySource,
+      hasOverride: resolved.hasOverride,
+      basePedagogy: resolved.basePedagogy,
       defaults: cloneConfig(state.defaults),
+      folder: resolved.folder,
+      folderId: resolved.folderId,
+      bindingSource: resolved.bindingSource,
       inferredFromProbe,
-      isLegacyDefault: isLegacyDefaultConfig(config),
+      isLegacyDefault: isLegacyDefaultConfig(resolved.config),
+      isLegacyPassthrough: isLegacyPassthrough(resolved.config, resolved.folder),
       previews,
       assumptions,
       revision: state.revision,
@@ -178,7 +233,7 @@ export function activate(ctx: BackendContext): () => void {
   // Register workspace defaults immediately (no-op if untouched legacy default).
   syncInstructions(null);
 
-  // Synchronously resolve per-session instructions before agent construction on turn-started.
+  // Synchronously resolve per-session & per-folder instructions before agent construction on turn-started.
   const unsubscribeEvents =
     typeof ctx.events.on === "function"
       ? ctx.events.on((event) => {
@@ -253,6 +308,9 @@ export function activate(ctx: BackendContext): () => void {
         syncInstructions(sessionId);
         return sessionSnapshot(sessionId);
       }
+      if (!existing && Object.keys(state.sessions).length >= MAX_SESSIONS) {
+        throw new Error(`Session overrides limit (${MAX_SESSIONS}) reached.`);
+      }
       const nextState = cloneStoredState(state);
       nextState.revision = nextRevision();
       nextState.sessions[sessionId] = nextConfig;
@@ -275,12 +333,211 @@ export function activate(ctx: BackendContext): () => void {
       return sessionSnapshot(sessionId);
     }),
 
+    ctx.handle("upsert-folder", (input) => {
+      assertActive();
+      const record = requireObject(input, "Expected { folder } payload.");
+      const parsed = parseFolderContextConfig(record.folder, { defaultUpdatedAt: nowIso() });
+      const exists = Object.hasOwn(state.folders, parsed.folderId);
+      if (!exists && Object.keys(state.folders).length >= MAX_FOLDERS) {
+        throw new Error(`Maximum of ${MAX_FOLDERS} folder contexts reached.`);
+      }
+      const nextState = cloneStoredState(state);
+      nextState.revision = nextRevision();
+      nextState.folders[parsed.folderId] = {
+        ...parsed,
+        updatedAt: nowIso(),
+      };
+      commit(nextState);
+      return stateSnapshot();
+    }),
+
+    ctx.handle("delete-folder", (input) => {
+      assertActive();
+      const record = requireObject(input, "Expected { folderId } payload.");
+      const folderId = requireExistingFolderId(state, record.folderId);
+      const nextState = cloneStoredState(state);
+      nextState.revision = nextRevision();
+      delete nextState.folders[folderId];
+      for (const [sid, boundId] of Object.entries(nextState.sessionFolders)) {
+        if (boundId === folderId) {
+          delete nextState.sessionFolders[sid];
+        }
+      }
+      commit(nextState);
+      return stateSnapshot();
+    }),
+
+    ctx.handle("bind-session-folder", (input) => {
+      assertActive();
+      const record = requireObject(input, "Expected { sessionId, folderId } payload.");
+      if (!isValidSessionId(record.sessionId)) {
+        throw new Error("Expected a valid sessionId.");
+      }
+      const sessionId = record.sessionId;
+      activeSessionId = sessionId;
+      const rawFolderId = record.folderId;
+
+      if (rawFolderId === null || rawFolderId === undefined || rawFolderId === "") {
+        if (!Object.hasOwn(state.sessionFolders, sessionId)) {
+          syncInstructions(sessionId);
+          return sessionSnapshot(sessionId);
+        }
+        const nextState = cloneStoredState(state);
+        nextState.revision = nextRevision();
+        delete nextState.sessionFolders[sessionId];
+        commit(nextState);
+        return sessionSnapshot(sessionId);
+      }
+
+      const folderId = requireExistingFolderId(state, rawFolderId);
+      if (state.sessionFolders[sessionId] === folderId) {
+        syncInstructions(sessionId);
+        return sessionSnapshot(sessionId);
+      }
+      if (!Object.hasOwn(state.sessionFolders, sessionId) && Object.keys(state.sessionFolders).length >= MAX_SESSIONS) {
+        throw new Error(`Session folder bindings limit (${MAX_SESSIONS}) reached.`);
+      }
+      const nextState = cloneStoredState(state);
+      nextState.revision = nextRevision();
+      nextState.sessionFolders[sessionId] = folderId;
+      commit(nextState);
+      return sessionSnapshot(sessionId);
+    }),
+
+    ctx.handle("add-folder-path", (input) => {
+      assertActive();
+      const record = requireObject(input, "Expected { folderId, path } payload.");
+      const folderId = requireExistingFolderId(state, record.folderId);
+      const cleanPath = normalizeAttachedPath(record.path);
+      const existing = state.folders[folderId]!;
+      if (existing.attachedPaths.includes(cleanPath)) {
+        return stateSnapshot();
+      }
+      if (existing.attachedPaths.length >= MAX_FOLDER_PATHS) {
+        throw new Error(`Folder attachedPaths exceeds maximum of ${MAX_FOLDER_PATHS} entries.`);
+      }
+      const nextState = cloneStoredState(state);
+      nextState.revision = nextRevision();
+      nextState.folders[folderId]!.attachedPaths.push(cleanPath);
+      nextState.folders[folderId]!.updatedAt = nowIso();
+      commit(nextState);
+      return stateSnapshot();
+    }),
+
+    ctx.handle("remove-folder-path", (input) => {
+      assertActive();
+      const record = requireObject(input, "Expected { folderId, path } payload.");
+      const folderId = requireExistingFolderId(state, record.folderId);
+      const cleanPath = normalizeAttachedPath(record.path);
+      const existing = state.folders[folderId]!;
+      if (!existing.attachedPaths.includes(cleanPath)) {
+        return stateSnapshot();
+      }
+      const nextState = cloneStoredState(state);
+      nextState.revision = nextRevision();
+      nextState.folders[folderId]!.attachedPaths = existing.attachedPaths.filter((p) => p !== cleanPath);
+      nextState.folders[folderId]!.updatedAt = nowIso();
+      commit(nextState);
+      return stateSnapshot();
+    }),
+
+    ctx.handle("upsert-syllabus-item", (input) => {
+      assertActive();
+      const record = requireObject(input, "Expected { folderId, item } payload.");
+      const folderId = requireExistingFolderId(state, record.folderId);
+      const item = parseSyllabusItem(record.item);
+      const nextState = cloneStoredState(state);
+      const folder = nextState.folders[folderId]!;
+      const idx = folder.syllabusChecklist.findIndex((existing) => existing.id === item.id);
+      if (idx >= 0) {
+        folder.syllabusChecklist[idx] = item;
+      } else {
+        if (folder.syllabusChecklist.length >= MAX_SYLLABUS_ITEMS) {
+          throw new Error(`syllabusChecklist exceeds maximum of ${MAX_SYLLABUS_ITEMS} items.`);
+        }
+        folder.syllabusChecklist.push(item);
+      }
+      // Validate complete checklist (parent existence & acyclicity).
+      folder.syllabusChecklist = parseSyllabusChecklist(folder.syllabusChecklist);
+      folder.updatedAt = nowIso();
+      nextState.revision = nextRevision();
+      commit(nextState);
+      return stateSnapshot();
+    }),
+
+    ctx.handle("cycle-syllabus-item-status", (input) => {
+      assertActive();
+      const record = requireObject(input, "Expected { folderId, itemId } payload.");
+      const folderId = requireExistingFolderId(state, record.folderId);
+      if (!isValidSyllabusItemId(record.itemId)) {
+        throw new Error("Expected a valid itemId.");
+      }
+      const nextState = cloneStoredState(state);
+      const folder = nextState.folders[folderId]!;
+      const target = folder.syllabusChecklist.find((item) => item.id === record.itemId);
+      if (!target) {
+        throw new Error(`Unknown syllabus itemId: ${record.itemId}`);
+      }
+      if (record.status !== undefined) {
+        if (!isSyllabusItemStatus(record.status)) {
+          throw new Error(`Invalid syllabus status: ${String(record.status)}`);
+        }
+        target.status = record.status;
+      } else {
+        target.status = nextSyllabusStatus(target.status);
+      }
+      folder.updatedAt = nowIso();
+      nextState.revision = nextRevision();
+      commit(nextState);
+      return stateSnapshot();
+    }),
+
+    ctx.handle("remove-syllabus-item", (input) => {
+      assertActive();
+      const record = requireObject(input, "Expected { folderId, itemId } payload.");
+      const folderId = requireExistingFolderId(state, record.folderId);
+      if (!isValidSyllabusItemId(record.itemId)) {
+        throw new Error("Expected a valid itemId.");
+      }
+      const nextState = cloneStoredState(state);
+      const folder = nextState.folders[folderId]!;
+      const target = folder.syllabusChecklist.find((item) => item.id === record.itemId);
+      if (!target) {
+        throw new Error(`Unknown syllabus itemId: ${record.itemId}`);
+      }
+      // Reparent direct children to target.parentId so removing a parent does not leave dangling references.
+      const remaining = folder.syllabusChecklist
+        .filter((item) => item.id !== record.itemId)
+        .map((item) => {
+          if (item.parentId !== record.itemId) return item;
+          const updated = { ...item };
+          if (target.parentId !== undefined) {
+            updated.parentId = target.parentId;
+          } else {
+            delete updated.parentId;
+          }
+          return updated;
+        });
+      folder.syllabusChecklist = parseSyllabusChecklist(remaining);
+      folder.updatedAt = nowIso();
+      nextState.revision = nextRevision();
+      commit(nextState);
+      return stateSnapshot();
+    }),
+
     ctx.handle("preview-instructions", (input) => {
       assertActive();
       const record = requireObject(input, "Expected { config } payload.");
       const config = parsePedagogyConfig(record.config);
       const includeLegacyDefault = record.includeLegacyDefault === true;
-      return assemblePromptBundle(config, { includeLegacyDefault });
+      let folderContext: FolderContextConfig | null = null;
+      if (record.folder !== undefined && record.folder !== null) {
+        folderContext = parseFolderContextConfig(record.folder, { defaultUpdatedAt: nowIso() });
+      } else if (typeof record.folderId === "string" && record.folderId.length > 0) {
+        const fid = requireExistingFolderId(state, record.folderId);
+        folderContext = cloneFolderContext(state.folders[fid]!);
+      }
+      return assemblePromptBundle(config, { includeLegacyDefault, folderContext });
     }),
   ];
 
